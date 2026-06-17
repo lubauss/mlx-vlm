@@ -14,7 +14,8 @@ from transformers.image_transforms import (
 )
 from transformers.image_utils import to_numpy_array
 
-from ..base import BaseImageProcessor
+from ..base import BaseImageProcessor, InputEmbeddingsFeatures
+from ..llava import processing_llava  # noqa: F401
 from .config import ModelConfig, VisionConfig
 from .language import LanguageModel
 from .vision import VisionModel
@@ -98,25 +99,32 @@ class Model(nn.Module):
         self,
         input_ids: Optional[mx.array] = None,
         pixel_values: Optional[mx.array] = None,
+        **kwargs,
     ):
         if pixel_values is None:
-            return self.language_model.model.embed_tokens(input_ids)
+            return InputEmbeddingsFeatures(
+                inputs_embeds=self.language_model.model.embed_tokens(input_ids)
+            )
 
         inputs_embeds = self.language_model.model.embed_tokens(input_ids)
 
-        *_, hidden_state = self.vision_tower(
-            pixel_values.transpose(0, 2, 3, 1), output_hidden_states=True
-        )
+        cached = kwargs.get("cached_image_features", None)
+        if cached is not None:
+            image_features = cached
+        else:
+            *_, hidden_state = self.vision_tower(
+                pixel_values.transpose(0, 2, 3, 1), output_hidden_states=True
+            )
 
-        image_features = hidden_state[-1].astype(pixel_values.dtype)
-        assert image_features.shape[-2] == 729
+            image_features = hidden_state[-1].astype(pixel_values.dtype)
+            assert image_features.shape[-2] == 729
 
-        image_features = self.mm_projector(image_features)
+            image_features = self.mm_projector(image_features)
 
         final_inputs_embeds = self._prepare_inputs_for_multimodal(
             image_features, inputs_embeds, input_ids
         )
-        return final_inputs_embeds
+        return InputEmbeddingsFeatures(inputs_embeds=final_inputs_embeds)
 
     def _prepare_inputs_for_multimodal(self, image_features, inputs_embeds, input_ids):
         image_token_index = self.config.image_token_index
@@ -157,11 +165,11 @@ class Model(nn.Module):
         cache: Optional[Tuple[mx.array, mx.array]] = None,
         **kwargs,
     ):
-        input_embeddings = self.get_input_embeddings(input_ids, pixel_values)
+        input_embeddings_features = self.get_input_embeddings(input_ids, pixel_values)
         logits = self.language_model(
             inputs=input_ids,
             cache=cache,
-            inputs_embeds=input_embeddings,
+            inputs_embeds=input_embeddings_features.inputs_embeds,
             mask=None,  # TODO: add mask
         )
         return logits

@@ -8,6 +8,7 @@ from mlx_vlm.models.qwen3_omni_moe.code2wav import Code2WavModel
 from mlx_vlm.models.qwen3_omni_moe.talker import Talker
 from mlx_vlm.models.qwen3_omni_moe.thinker import Thinker
 
+from . import processing_qwen3_omni_moe  # noqa: F401
 from .config import ModelConfig
 
 
@@ -67,6 +68,9 @@ class Model(nn.Module):
         audio_feature_lengths: Optional[mx.array] = None,
         **kwargs,
     ):
+        # prepare_inputs passes the audio mask as `feature_attention_mask`.
+        if input_features_mask is None:
+            input_features_mask = kwargs.get("feature_attention_mask")
         return self.thinker.get_input_embeddings(
             input_ids=input_ids,
             pixel_values=pixel_values,
@@ -103,6 +107,11 @@ class Model(nn.Module):
         return vision_output
 
     @property
+    def language_model(self):
+        """Expose thinker's language model for the generic generate path."""
+        return self.thinker.language_model
+
+    @property
     def layers(self):
         return self.thinker.language_model.layers
 
@@ -121,9 +130,10 @@ class Model(nn.Module):
                 "audio_feature_lengths",
             ]
         }
-        inputs_embeds, _, _ = self.thinker.get_input_embeddings(
+        input_embedding_features = self.thinker.get_input_embeddings(
             input_ids, **embed_kwargs
         )
+        inputs_embeds = input_embedding_features.inputs_embeds
 
         lm_kwargs = {
             k: v for k, v in kwargs.items() if k in ["image_grid_thw", "video_grid_thw"]

@@ -4,6 +4,8 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
+from ..base import InputEmbeddingsFeatures
+from . import processing_gemma3  # noqa: F401
 from .config import ModelConfig
 from .language import LanguageModel, RMSNorm
 from .vision import VisionModel
@@ -86,20 +88,27 @@ class Model(nn.Module):
         input_ids: Optional[mx.array] = None,
         pixel_values: Optional[mx.array] = None,
         mask: Optional[mx.array] = None,
+        **kwargs,
     ):
         if pixel_values is None:
-            return self.language_model.model.embed_tokens(input_ids), None, None
+            return InputEmbeddingsFeatures(
+                inputs_embeds=self.language_model.model.embed_tokens(input_ids)
+            )
 
         inputs_embeds = self.language_model.model.embed_tokens(input_ids)
 
-        hidden_state, _, _ = self.vision_tower(
-            pixel_values.transpose(0, 2, 3, 1).astype(inputs_embeds.dtype),
-            output_hidden_states=True,
-        )
+        cached = kwargs.get("cached_image_features", None)
+        if cached is not None:
+            image_features = cached
+        else:
+            hidden_state, _, _ = self.vision_tower(
+                pixel_values.transpose(0, 2, 3, 1).astype(inputs_embeds.dtype),
+                output_hidden_states=True,
+            )
 
-        image_features = self.multi_modal_projector(hidden_state)
+            image_features = self.multi_modal_projector(hidden_state)
 
-        final_inputs_embeds, final_attention_mask_4d, image_mask = (
+        final_inputs_embeds, final_attention_mask_4d = (
             self.prepare_inputs_for_multimodal(
                 self.config.hidden_size,
                 self.config.pad_token_id,
@@ -110,7 +119,9 @@ class Model(nn.Module):
                 mask,
             )
         )
-        return final_inputs_embeds, final_attention_mask_4d, image_mask
+        return InputEmbeddingsFeatures(
+            inputs_embeds=final_inputs_embeds, attention_mask_4d=final_attention_mask_4d
+        )
 
     @staticmethod
     def prepare_inputs_for_multimodal(
@@ -159,16 +170,11 @@ class Model(nn.Module):
         final_attention_mask_4d = final_attention_mask_4d
         final_attention_mask_4d = mx.expand_dims(final_attention_mask_4d, 1)
         final_embedding = mx.array(final_embedding)
-        # Return image_mask for bidirectional attention in language model
-        return final_embedding.astype(inputs_embeds.dtype), final_attention_mask_4d, image_mask
+        return final_embedding.astype(inputs_embeds.dtype), final_attention_mask_4d
 
     @property
     def layers(self):
         return self.language_model.model.layers
-
-    def make_cache(self):
-        """Delegate cache creation to language model (has GEMMA3_SLIDING_WINDOW patch)."""
-        return self.language_model.make_cache()
 
     def __call__(
         self,
@@ -178,18 +184,16 @@ class Model(nn.Module):
         cache: Optional[mx.array] = None,
         **kwargs,
     ):
-        input_embeddings, _, _ = self.get_input_embeddings(input_ids, pixel_values, mask)
-
-        # Compute image_mask from input_ids for bidirectional attention
-        # image_token_index marks positions where image features were inserted
-        image_mask = None
-        if pixel_values is not None:
-            image_mask = (input_ids == self.config.image_token_index)
+        input_embeddings_features = self.get_input_embeddings(
+            input_ids, pixel_values, mask
+        )
+        inputs_embeds = input_embeddings_features.inputs_embeds
+        attention_mask = input_embeddings_features.attention_mask_4d
 
         logits = self.language_model(
             inputs=input_ids,
             cache=cache,
-            inputs_embeds=input_embeddings,
-            image_mask=image_mask,  # Pass image mask for bidirectional attention
+            inputs_embeds=inputs_embeds,
+            mask=attention_mask,
         )
         return logits

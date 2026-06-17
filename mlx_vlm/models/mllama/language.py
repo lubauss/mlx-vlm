@@ -67,7 +67,10 @@ class MllamaTextCrossAttention(nn.Module):
                 .transpose(0, 2, 1, 3)
             )
             key_states = self.k_norm(key_states)
-        elif cache is not None and cache.offset > 0:
+        elif cache is not None and (
+            (isinstance(cache.offset, mx.array) and cache.offset.max().item() > 0)
+            or (not isinstance(cache.offset, mx.array) and cache.offset > 0)
+        ):
             key_states, value_states = cache.fetch()
         else:
             key_states, value_states = mx.split(query, 2, axis=1)
@@ -141,8 +144,19 @@ class MllamaTextSelfAttention(nn.Module):
         )
 
         if cache is not None:
-            query_states = self.rope(query_states, offset=cache.offset)
-            key_states = self.rope(key_states, offset=cache.offset)
+            # Prefer cache._idx (Python int) to avoid a per-step GPU sync.
+            if hasattr(cache, "_idx"):
+                offset = int(cache._idx)
+            else:
+                offset = cache.offset
+                if isinstance(offset, mx.array):
+                    offset = (
+                        int(offset.max().item())
+                        if offset.size > 1
+                        else int(offset.item())
+                    )
+            query_states = self.rope(query_states, offset=offset)
+            key_states = self.rope(key_states, offset=offset)
             key_states, value_states = cache.update_and_fetch(key_states, value_states)
         else:
             query_states = self.rope(query_states)
@@ -279,15 +293,12 @@ class MllamaTextModel(nn.Module):
         inputs_embeds: Optional[mx.array] = None,
         cache: Optional[KVCache] = None,
     ) -> mx.array:
-        if input_ids is not None and inputs_embeds is not None:
-            raise ValueError(
-                "You cannot specify both input_ids and inputs_embeds at the same time"
-            )
+        # Prioritize inputs_embeds if provided
+        if inputs_embeds is not None:
+            batch_size, seq_length, _ = inputs_embeds.shape
         elif input_ids is not None:
             batch_size, seq_length = input_ids.shape
             inputs_embeds = self.embed_tokens(input_ids)
-        elif inputs_embeds is not None:
-            batch_size, seq_length, _ = inputs_embeds.shape
         else:
             raise ValueError("You have to specify either input_ids or inputs_embeds")
 
@@ -334,17 +345,18 @@ class LanguageModel(nn.Module):
 
     def __call__(
         self,
-        input_ids: Optional[mx.array] = None,
+        inputs: Optional[mx.array] = None,
+        inputs_embeds: Optional[mx.array] = None,
         mask: Optional[mx.array] = None,
+        cache: Optional[KVCache] = None,
         cross_attention_states: Optional[mx.array] = None,
         cross_attention_mask: Optional[mx.array] = None,
         full_text_row_masked_out_mask: Optional[mx.array] = None,
-        inputs_embeds: Optional[mx.array] = None,
-        cache: Optional[KVCache] = None,
+        **kwargs,
     ) -> Tuple[mx.array, Optional[mx.array]]:
 
         hidden_states = self.model(
-            input_ids=input_ids,
+            input_ids=inputs,
             mask=mask,
             cross_attention_states=cross_attention_states,
             cross_attention_mask=cross_attention_mask,

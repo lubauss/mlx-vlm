@@ -7,7 +7,8 @@ from PIL import Image
 from transformers.image_processing_utils import BatchFeature
 from transformers.image_utils import to_numpy_array
 
-from ..base import BaseImageProcessor, expand2square
+from ..base import BaseImageProcessor, InputEmbeddingsFeatures, expand2square
+from . import processing_multi_modality  # noqa: F401
 from .config import ModelConfig
 from .language import LanguageModel
 from .vision import VisionModel
@@ -250,9 +251,12 @@ class Model(nn.Module):
         self,
         input_ids: Optional[mx.array] = None,
         pixel_values: Optional[mx.array] = None,
+        **kwargs,
     ):
         if pixel_values is None:
-            return self.language_model.model.embed_tokens(input_ids)
+            return InputEmbeddingsFeatures(
+                inputs_embeds=self.language_model.model.embed_tokens(input_ids)
+            )
 
         image_token_index = self.config.image_token_index
         num_image_tokens = self.config.num_image_tokens
@@ -272,24 +276,28 @@ class Model(nn.Module):
         # Get the input embeddings from the language model
         inputs_embeds = self.language_model.model.embed_tokens(input_ids)
 
-        # Get the ouptut hidden states from the vision model
-        if self.config.vision_config.cls == "HybridVisionTower":
-            hidden_states = self.vision_model(
-                pixel_values.transpose(0, 2, 3, 1), output_hidden_states=True
-            )
+        cached = kwargs.get("cached_image_features", None)
+        if cached is not None:
+            image_features = cached
         else:
-            hidden_states, _, _ = self.vision_model(
-                pixel_values.transpose(0, 2, 3, 1), output_hidden_states=True
-            )
+            # Get the ouptut hidden states from the vision model
+            if self.config.vision_config.cls == "HybridVisionTower":
+                hidden_states = self.vision_model(
+                    pixel_values.transpose(0, 2, 3, 1), output_hidden_states=True
+                )
+            else:
+                hidden_states, _, _ = self.vision_model(
+                    pixel_values.transpose(0, 2, 3, 1), output_hidden_states=True
+                )
 
-        # Pass image features through the multi-modal projector
-        image_features = self.aligner(hidden_states)
+            # Pass image features through the multi-modal projector
+            image_features = self.aligner(hidden_states)
 
         # Insert special image tokens in the input_ids
         final_inputs_embeds = self._merge_input_ids_with_image_features(
             image_features, inputs_embeds, input_ids
         )
-        return final_inputs_embeds
+        return InputEmbeddingsFeatures(inputs_embeds=final_inputs_embeds)
 
     def _merge_input_ids_with_image_features(
         self, image_features, inputs_embeds, input_ids
@@ -326,8 +334,10 @@ class Model(nn.Module):
         **kwargs,
     ):
 
-        input_embeddings = self.get_input_embeddings(input_ids, pixel_values)
+        input_embeddings_features = self.get_input_embeddings(input_ids, pixel_values)
         logits = self.language_model(
-            input_ids, cache=cache, inputs_embeds=input_embeddings
+            input_ids,
+            cache=cache,
+            inputs_embeds=input_embeddings_features.inputs_embeds,
         )
         return logits

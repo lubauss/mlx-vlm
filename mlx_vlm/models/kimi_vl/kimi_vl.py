@@ -2,8 +2,8 @@ from typing import Optional
 
 import mlx.core as mx
 import mlx.nn as nn
-import numpy as np
 
+from ..base import InputEmbeddingsFeatures
 from .config import ModelConfig
 from .language import LanguageModel
 from .vision import VisionModel
@@ -50,35 +50,51 @@ class Model(nn.Module):
         self,
         input_ids: Optional[mx.array] = None,
         pixel_values: Optional[mx.array] = None,
-        grid_thw: Optional[mx.array] = None,
+        **kwargs,
     ):
+        image_grid_thw = kwargs.pop("image_grid_hws", None)
+        video_grid_thw = kwargs.pop("video_grid_hws", None)
+        image_token_id = kwargs.pop("image_token_id", None)
+        grid_shapes = kwargs.pop("_grid_shapes", None)
+        grid_thw = image_grid_thw if image_grid_thw is not None else video_grid_thw
+
         if pixel_values is None:
-            return self.language_model.embed_tokens(input_ids)
+            inputs_embeds = self.language_model.embed_tokens(input_ids)
+            return InputEmbeddingsFeatures(inputs_embeds=inputs_embeds)
 
         inputs_embeds = self.language_model.embed_tokens(input_ids)
 
-        hidden_state = self.vision_tower(
-            pixel_values.transpose(0, 2, 3, 1),
-            output_hidden_states=True,
-            grid_thw=grid_thw,
-        )
+        cached = kwargs.get("cached_image_features", None)
+        if cached is not None:
+            image_features = cached
+        else:
+            hidden_state = self.vision_tower(
+                pixel_values.transpose(0, 2, 3, 1),
+                output_hidden_states=True,
+                grid_thw=grid_thw,
+                grid_shapes=grid_shapes,
+            )
 
-        image_features = self.multi_modal_projector(hidden_state)
+            image_features = self.multi_modal_projector(hidden_state)
 
-        final_inputs_embeds = self._prepare_inputs_for_multimodal(
-            image_features, inputs_embeds, input_ids
-        )
-        return final_inputs_embeds
+        image_mask = mx.zeros(input_ids.shape, dtype=mx.bool_)
+        for tid in [
+            image_token_id,
+            self.config.image_token_index,
+            getattr(self.config, "media_placeholder_token_id", None),
+        ]:
+            if tid is not None:
+                if isinstance(tid, mx.array) and tid.size == 0:
+                    continue
+                image_mask = image_mask | (input_ids == tid)
 
-    def _prepare_inputs_for_multimodal(self, image_features, inputs_embeds, input_ids):
-        image_token_index = self.config.image_token_index
+        mask_flat = image_mask.reshape(-1)
+        cumsum = mx.cumsum(mask_flat.astype(mx.int32)) - 1
+        feat_idx = mx.where(mask_flat, cumsum, 0).reshape(input_ids.shape)
+        gathered = image_features[feat_idx]
+        inputs_embeds = mx.where(image_mask[..., None], gathered, inputs_embeds)
 
-        # Positions of <image> tokens in input_ids, assuming batch size is 1
-        image_positions = np.where(input_ids == image_token_index)[1].tolist()
-
-        inputs_embeds[:, image_positions, :] = image_features
-
-        return inputs_embeds
+        return InputEmbeddingsFeatures(inputs_embeds=inputs_embeds)
 
     @property
     def layers(self):
@@ -91,14 +107,14 @@ class Model(nn.Module):
         cache=None,
         **kwargs,
     ):
-        image_grid_thw = kwargs.pop("image_grid_hws", None)
-        video_grid_thw = kwargs.pop("video_grid_hws", None)
-        grid_thw = image_grid_thw if image_grid_thw is not None else video_grid_thw
-        input_embeddings = self.get_input_embeddings(
-            input_ids, pixel_values, grid_thw=grid_thw
+
+        input_embeddings_features = self.get_input_embeddings(
+            input_ids, pixel_values, **kwargs
         )
         logits = self.language_model(
-            inputs=input_ids, cache=cache, inputs_embeds=input_embeddings
+            inputs=input_ids,
+            cache=cache,
+            inputs_embeds=input_embeddings_features.inputs_embeds,
         )
         return logits
 

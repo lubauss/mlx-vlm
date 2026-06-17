@@ -171,58 +171,13 @@ class TransformerBlock(nn.Module):
         return out
 
 
-def create_bidirectional_image_mask(causal_mask: mx.array, image_mask: mx.array) -> mx.array:
-    """
-    Modify causal mask to allow bidirectional attention for image tokens.
-
-    For Gemma 3, image tokens should have full bidirectional attention (can attend
-    to all other image tokens), while text tokens maintain causal attention.
-
-    Args:
-        causal_mask: The standard causal attention mask [batch, 1, seq_len, seq_len]
-        image_mask: Boolean mask indicating image positions [batch, seq_len]
-
-    Returns:
-        Modified mask with bidirectional attention for image tokens
-    """
-    import logging
-    logger = logging.getLogger(__name__)
-
-    if image_mask is None:
-        logger.info("[BIDIR MASK] No image_mask provided")
-        return causal_mask
-
-    # If causal_mask is "causal" string, we need to create the actual mask
-    if not isinstance(causal_mask, mx.array):
-        logger.info(f"[BIDIR MASK] causal_mask is not array: {type(causal_mask)}")
-        return causal_mask
-
-    batch_size, seq_len = image_mask.shape
-    num_image_tokens = mx.sum(image_mask).item()
-    logger.info(f"[BIDIR MASK] Creating bidirectional mask: {num_image_tokens} image tokens out of {seq_len}")
-
-    # Create bidirectional mask for image tokens
-    # image_mask: [batch, seq_len] -> expand to [batch, 1, seq_len, 1] and [batch, 1, 1, seq_len]
-    image_mask_q = mx.expand_dims(mx.expand_dims(image_mask, 1), -1)  # [batch, 1, seq_len, 1]
-    image_mask_k = mx.expand_dims(mx.expand_dims(image_mask, 1), 2)   # [batch, 1, 1, seq_len]
-
-    # Bidirectional: both query and key are image tokens
-    bidirectional_mask = image_mask_q & image_mask_k  # [batch, 1, seq_len, seq_len]
-
-    # Combine: use causal mask OR bidirectional for image-to-image attention
-    # causal_mask is True where attention is allowed
-    combined_mask = causal_mask | bidirectional_mask
-
-    logger.info(f"[BIDIR MASK] Combined mask shape: {combined_mask.shape}")
-
-    return combined_mask
-
-
 class Gemma3Model(nn.Module):
     def __init__(self, config: TextConfig):
         super().__init__()
         self.config = config
         self.vocab_size = config.vocab_size
+        self.window_size = config.sliding_window
+        self.sliding_window_pattern = config.sliding_window_pattern
         self.num_hidden_layers = config.num_hidden_layers
         assert self.vocab_size > 0
         self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size)
@@ -238,11 +193,7 @@ class Gemma3Model(nn.Module):
         inputs_embeds: mx.array = None,
         mask: mx.array = None,
         cache=None,
-        image_mask: mx.array = None,  # For bidirectional image attention (computed from inputs if not provided)
     ):
-        import logging
-        logger = logging.getLogger(__name__)
-
         if inputs_embeds is None:
             h = self.embed_tokens(inputs)
         else:
@@ -253,35 +204,23 @@ class Gemma3Model(nn.Module):
         if cache is None:
             cache = [None] * len(self.layers)
 
-        # image_mask should be passed from gemma3.py Model.__call__ which has access to image_token_index
-        if image_mask is not None:
-            num_images = mx.sum(image_mask).item()
-            if num_images > 0:
-                logger.info(f"[Gemma3Model] Received image_mask: {num_images} image tokens out of {inputs.shape[1]}")
-
         if mask is None:
-            # FIX: Pass single cache object (not list slice) and window_size parameter
-            # See mlx_lm/models/gemma3_text.py for reference implementation
             global_mask = create_attention_mask(
-                h, cache[self.config.sliding_window_pattern - 1], return_array=True
-            )
-            sliding_window_mask = create_attention_mask(
-                h,
-                cache[0],
-                window_size=self.config.sliding_window,
-                return_array=True,
+                h, cache[self.sliding_window_pattern - 1]
             )
 
-            # Apply bidirectional attention for image tokens
-            if image_mask is not None and mx.sum(image_mask).item() > 0:
-                logger.info(f"[Gemma3Model] Applying bidirectional mask for image tokens")
-                global_mask = create_bidirectional_image_mask(global_mask, image_mask)
-                sliding_window_mask = create_bidirectional_image_mask(sliding_window_mask, image_mask)
+            if self.sliding_window_pattern > 1:
+                sliding_window_mask = create_attention_mask(
+                    h,
+                    cache[0],
+                    window_size=self.window_size,
+                )
+            else:
+                sliding_window_mask = None
 
         for i, (layer, c) in enumerate(zip(self.layers, cache)):
             is_global = (
-                i % self.config.sliding_window_pattern
-                == self.config.sliding_window_pattern - 1
+                i % self.sliding_window_pattern == self.sliding_window_pattern - 1
             )
 
             local_mask = mask
@@ -309,9 +248,9 @@ class LanguageModel(nn.Module):
         inputs_embeds: Optional[mx.array] = None,
         mask: Optional[mx.array] = None,
         cache=None,
-        image_mask: Optional[mx.array] = None,  # NEW: for bidirectional image attention
+        **kwargs,
     ):
-        out = self.model(inputs, inputs_embeds=inputs_embeds, mask=mask, cache=cache, image_mask=image_mask)
+        out = self.model(inputs, inputs_embeds=inputs_embeds, mask=mask, cache=cache)
         out = self.lm_head(out)
         return LanguageModelOutput(logits=out)
 
@@ -337,44 +276,17 @@ class LanguageModel(nn.Module):
         return self.config.num_key_value_heads
 
     def make_cache(self):
-        import os
-        import logging
-        logger = logging.getLogger(__name__)
-
-        # Allow override via environment variable for extended context support.
-        # Gemma 3's default sliding_window=1024 limits effective context on
-        # Apple Silicon due to Metal GPU timeout at higher token counts.
-        #
-        # Options:
-        #   - Default (1024): ~10K token context, most memory efficient
-        #   - GEMMA3_SLIDING_WINDOW=8192: ~40K token context
-        #   - GEMMA3_SLIDING_WINDOW=0: ~50K token context (full KVCache)
-        #
-        # See: https://github.com/Blaizzy/mlx-vlm/pull/667
-        sliding_window_override = os.environ.get("GEMMA3_SLIDING_WINDOW")
-        if sliding_window_override is not None:
-            sliding_window = int(sliding_window_override)
-            logger.info(f"[Gemma3 make_cache] Using GEMMA3_SLIDING_WINDOW={sliding_window}")
-        else:
-            sliding_window = self.config.sliding_window
-            logger.info(f"[Gemma3 make_cache] Using default sliding_window={sliding_window}")
-
         caches = []
         for i in range(self.config.num_hidden_layers):
             if (
                 i % self.config.sliding_window_pattern
                 == self.config.sliding_window_pattern - 1
             ):
-                # Global attention layer - always uses full KVCache
-                caches.append(KVCache())
-            elif sliding_window == 0:
-                # Override: use full KVCache for all layers (maximum context)
                 caches.append(KVCache())
             else:
-                # Local attention layer - uses RotatingKVCache with sliding window
                 caches.append(
                     RotatingKVCache(
-                        max_size=sliding_window,
+                        max_size=self.config.sliding_window,
                         keep=0,
                     )
                 )

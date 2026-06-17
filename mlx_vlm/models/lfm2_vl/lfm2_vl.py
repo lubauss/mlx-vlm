@@ -4,6 +4,8 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
+from ..base import InputEmbeddingsFeatures
+from . import processing_lfm2_vl  # noqa: F401
 from .config import ModelConfig
 from .language import LanguageModel
 from .vision import VisionModel
@@ -13,10 +15,8 @@ class Lfm2VlMultiModalProjector(nn.Module):
     def __init__(self, config: ModelConfig):
         super().__init__()
         in_channels = config.vision_config.hidden_size * (config.downsample_factor**2)
-        if config.projector_use_layernorm:
-            self.layer_norm = nn.LayerNorm(in_channels)
-        else:
-            self.layer_norm = nn.Identity()
+        self.projector_use_layernorm = config.projector_use_layernorm
+        self.layer_norm = nn.LayerNorm(in_channels)
         self.linear_1 = nn.Linear(
             in_channels,
             config.projector_hidden_size,
@@ -30,7 +30,9 @@ class Lfm2VlMultiModalProjector(nn.Module):
         )
 
     def __call__(self, x):
-        x = self.linear_1(self.layer_norm(x))
+        if self.projector_use_layernorm:
+            x = self.layer_norm(x)
+        x = self.linear_1(x)
         x = self.linear_2(nn.gelu(x))
         return x
 
@@ -114,43 +116,48 @@ class Model(nn.Module):
         self,
         input_ids: Optional[mx.array] = None,
         pixel_values: Optional[mx.array] = None,
-        spatial_shapes: Optional[mx.array] = None,
-        pixel_attention_mask: Optional[mx.array] = None,
+        **kwargs,
     ):
+        spatial_shapes = kwargs.get("spatial_shapes", None)
+        pixel_attention_mask = kwargs.get("pixel_attention_mask", None)
 
         inputs_embeds = self.language_model.model.embed_tokens(input_ids)
 
         if pixel_values is None:
-            return inputs_embeds
+            return InputEmbeddingsFeatures(inputs_embeds=inputs_embeds)
 
-        # Get the ouptut hidden states from the vision model
-        *_, hidden_states = self.vision_tower(
-            pixel_values, output_hidden_states=True, spatial_shapes=spatial_shapes
-        )
+        cached = kwargs.get("cached_image_features", None)
+        if cached is not None:
+            image_features = cached
+        else:
+            # Get the ouptut hidden states from the vision model
+            *_, hidden_states = self.vision_tower(
+                pixel_values, output_hidden_states=True, spatial_shapes=spatial_shapes
+            )
 
-        img_feature_lengths = pixel_attention_mask.sum(axis=1).tolist()
-        image_features = []
+            img_feature_lengths = pixel_attention_mask.sum(axis=1).tolist()
+            image_features = []
 
-        for img_idx in range(hidden_states.shape[0]):
-            feature = hidden_states[img_idx]
+            for img_idx in range(hidden_states.shape[0]):
+                feature = hidden_states[img_idx]
 
-            feature = feature[: img_feature_lengths[img_idx], :][None, ...]
+                feature = feature[: img_feature_lengths[img_idx], :][None, ...]
 
-            feature_org_h, feature_org_w = spatial_shapes[img_idx]
-            feature = feature.reshape(1, feature_org_h, feature_org_w, -1)
-            feature = self.pixel_unshuffle(feature)
+                feature_org_h, feature_org_w = spatial_shapes[img_idx]
+                feature = feature.reshape(1, feature_org_h, feature_org_w, -1)
+                feature = self.pixel_unshuffle(feature)
 
-            img_embedding = self.multi_modal_projector(feature)
+                img_embedding = self.multi_modal_projector(feature)
 
-            img_embedding = img_embedding.reshape(-1, img_embedding.shape[-1])
-            image_features.append(img_embedding)
+                img_embedding = img_embedding.reshape(-1, img_embedding.shape[-1])
+                image_features.append(img_embedding)
 
-        image_features = mx.concatenate(image_features, axis=0)
+            image_features = mx.concatenate(image_features, axis=0)
 
         final_inputs_embeds = self.merge_input_ids_with_image_features(
             image_features, inputs_embeds, input_ids, self.config.image_token_index
         )
-        return final_inputs_embeds
+        return InputEmbeddingsFeatures(inputs_embeds=final_inputs_embeds)
 
     @staticmethod
     def merge_input_ids_with_image_features(
@@ -188,12 +195,12 @@ class Model(nn.Module):
     ):
         spatial_shapes = kwargs.get("spatial_shapes", None)
         pixel_attention_mask = kwargs.get("pixel_attention_mask", None)
-        input_embeddings = self.get_input_embeddings(
+        input_embeddings_features = self.get_input_embeddings(
             input_ids, pixel_values, spatial_shapes, pixel_attention_mask
         )
 
         logits = self.language_model(
-            input_ids, mask=None, cache=cache, inputs_embeds=input_embeddings
+            input_ids, mask=None, cache=cache, inputs_embeds=input_embeddings_features
         )
         return logits
 

@@ -1,10 +1,25 @@
-from typing import List, Optional
+from typing import List, Optional, Sequence, Tuple
 
 import mlx.core as mx
 import mlx.nn as nn
 
 from ..kernels import bicubic_interpolate
 from .config import VisionConfig
+
+
+def _as_hw_shapes(grid_hws) -> List[Tuple[int, int]]:
+    raw_shapes = grid_hws.tolist() if hasattr(grid_hws, "tolist") else grid_hws
+    return [(int(shape[0]), int(shape[1])) for shape in raw_shapes]
+
+
+def _resolve_hw_shapes(grid_hws, grid_shapes=None) -> List[Tuple[int, int]]:
+    return _as_hw_shapes(grid_shapes if grid_shapes is not None else grid_hws)
+
+
+def make_block_attention_mask(cu_seqlens: mx.array, seq_length: int) -> mx.array:
+    pos = mx.arange(seq_length)
+    block_id = mx.sum(pos[None, :] >= cu_seqlens[1:, None], axis=0)
+    return block_id[:, None] == block_id[None, :]
 
 
 def check_array_shape(arr):
@@ -58,7 +73,8 @@ class VisionRotaryEmbedding(nn.Module):
         inv_freq = 1.0 / (
             self.theta ** (mx.arange(0, self.dim, 2, dtype=mx.float32) / self.dim)
         )
-        seq = mx.arange(seqlen.tolist(), dtype=inv_freq.dtype)
+        n = int(seqlen) if not isinstance(seqlen, int) else seqlen
+        seq = mx.arange(n, dtype=inv_freq.dtype)
         freqs = mx.outer(seq, inv_freq)
         return freqs
 
@@ -73,25 +89,24 @@ class Learnable2DInterpPosEmb(nn.Module):
         self.interpolation_mode = interpolation_mode
         self.weight = mx.ones((height, width, dim))
 
-    def __call__(self, x: mx.array, grid_hws: mx.array) -> mx.array:
-        pos_embs = []
-        for shape in grid_hws.tolist():
-            if shape == self.weight.shape[:-1]:
-                pos_embs.append(self.weight.flatten(end_axis=1))
-            else:
-                result = (
-                    bicubic_interpolate(
-                        mx.expand_dims(self.weight.transpose(2, 0, 1), axis=0),
-                        size=shape,
-                    )
-                    .squeeze(0)
-                    .transpose(1, 2, 0)
-                    .flatten(end_axis=1)
-                )
+    def _get_pos_emb(self, shape: Tuple[int, int]) -> mx.array:
+        if shape == self.weight.shape[:-1]:
+            return self.weight.flatten(end_axis=1)
 
-                pos_embs.append(result)
+        return (
+            bicubic_interpolate(
+                mx.expand_dims(self.weight.transpose(2, 0, 1), axis=0),
+                size=shape,
+            )
+            .squeeze(0)
+            .transpose(1, 2, 0)
+            .flatten(end_axis=1)
+        )
 
-        out = x + mx.concatenate(pos_embs).astype(x.dtype)
+    def __call__(self, x: mx.array, grid_hws: mx.array, grid_shapes=None) -> mx.array:
+        shapes = _resolve_hw_shapes(grid_hws, grid_shapes)
+        pos_embs = [self._get_pos_emb(shape) for shape in shapes]
+        out = x + mx.concatenate(pos_embs, axis=0).astype(x.dtype)
         return out
 
 
@@ -120,10 +135,12 @@ class PatchEmbed(nn.Module):
             height=init_pos_emb_height, width=init_pos_emb_height, dim=embed_dim
         )
 
-    def __call__(self, hidden_states: mx.array, grid_thw: mx.array) -> mx.array:
+    def __call__(
+        self, hidden_states: mx.array, grid_thw: mx.array, grid_shapes=None
+    ) -> mx.array:
         hidden_states = self.proj(hidden_states).swapaxes(1, 3)
         hidden_states = hidden_states.reshape(hidden_states.shape[0], -1)
-        hidden_states = self.pos_emb(hidden_states, grid_thw)
+        hidden_states = self.pos_emb(hidden_states, grid_thw, grid_shapes=grid_shapes)
         return hidden_states
 
 
@@ -188,44 +205,40 @@ class Attention(nn.Module):
         self.wo = nn.Linear(dim, dim, bias=True)
 
     def __call__(
-        self, x: mx.array, cu_seqlens: mx.array, rotary_pos_emb: mx.array = None
+        self,
+        x: mx.array,
+        cu_seqlens: Optional[mx.array] = None,
+        rotary_pos_emb: mx.array = None,
+        attention_mask: Optional[mx.array] = None,
     ) -> mx.array:
         seq_length = x.shape[0]
-        qkv = self.wqkv(x)
-
-        qkv_shape = qkv.shape[:-1] + (
-            3,
-            self.num_heads,
-            self.head_dim,
+        qkv = (
+            self.wqkv(x)
+            .reshape(seq_length, 3, self.num_heads, self.head_dim)
+            .transpose(1, 0, 2, 3)
         )
-        # xqkv: (batch_size, seqlen, 3, nheads, headdim)
-        qkv = qkv.reshape(*qkv_shape)
-
-        q, k, v = mx.split(qkv, 3, axis=1)
-        q = q.squeeze(1)
-        k = k.squeeze(1)
-        v = v.squeeze(1)
+        q, k, v = mx.split(qkv, 3)
+        q = q.squeeze(0)
+        k = k.squeeze(0)
+        v = v.squeeze(0)
 
         q, k = apply_rope(q, k, rotary_pos_emb)
 
-        attention_mask = mx.zeros((1, seq_length, seq_length), dtype=x.dtype)
+        if attention_mask is None:
+            if cu_seqlens is None:
+                raise ValueError(
+                    "Either attention_mask or cu_seqlens must be provided."
+                )
+            attention_mask = make_block_attention_mask(cu_seqlens, seq_length)
 
-        # Create attention mask for each sequence in the batch
-        for i in range(1, len(cu_seqlens)):
-            start = int(cu_seqlens[i - 1])
-            end = int(cu_seqlens[i])
-            attention_mask[..., start:end, start:end] = 1
+        q = q.transpose(1, 0, 2)[None, ...]
+        k = k.transpose(1, 0, 2)[None, ...]
+        v = v.transpose(1, 0, 2)[None, ...]
 
-        q = q.transpose(1, 0, 2)
-        k = k.transpose(1, 0, 2)
-        v = v.transpose(1, 0, 2)
-
-        attn_weight = q @ k.swapaxes(-2, -1) / mx.sqrt(q.shape[-1])
-        attn_weight += attention_mask
-        attn_weight = mx.softmax(attn_weight, axis=-1).astype(q.dtype)
-
-        attn_output = attn_weight @ v
-        attn_output = attn_output.transpose(1, 0, 2)
+        attn_output = mx.fast.scaled_dot_product_attention(
+            q, k, v, scale=self.scale, mask=attention_mask
+        )
+        attn_output = attn_output.transpose(0, 2, 1, 3)
         attn_output = attn_output.reshape(seq_length, -1)
         return self.wo(attn_output)
 
@@ -252,11 +265,14 @@ class Qwen2VLVisionBlock(nn.Module):
         self.attn = Attention(dim=config.embed_dim, num_heads=config.num_heads)
         self.mlp = MLP(dim=config.embed_dim, hidden_dim=config.intermediate_size)
 
-    def __call__(self, hidden_states, cu_seqlens, rotary_pos_emb) -> mx.array:
+    def __call__(
+        self, hidden_states, cu_seqlens, rotary_pos_emb, attention_mask: mx.array
+    ) -> mx.array:
         hidden_states = hidden_states + self.attn(
             self.norm0(hidden_states),
             cu_seqlens=cu_seqlens,
             rotary_pos_emb=rotary_pos_emb,
+            attention_mask=attention_mask,
         )
         hidden_states = hidden_states + self.mlp(self.norm1(hidden_states))
         return hidden_states
@@ -290,8 +306,6 @@ class Rope2DPosEmb(nn.Module):
         self.max_height = max_height
         self.max_width = max_width
         self.theta_base = theta_base
-
-        self._freqs_cis = None
 
     def extra_repr(self):
         return f"dim={self.dim}, max_height={self.max_height}, max_width={self.max_width}, theta_base={self.theta_base}"
@@ -332,7 +346,7 @@ class Rope2DPosEmb(nn.Module):
         freqs_cis = freqs_cis.reshape(self.max_height, self.max_width, -1)
         return freqs_cis
 
-    def get_freqs_cis(self, grid_hws: mx.array) -> mx.array:
+    def get_freqs_cis(self, grid_hws: mx.array, grid_shapes=None) -> mx.array:
         """
         Args:
             grid_hws (mx.array): grid height and width
@@ -340,10 +354,8 @@ class Rope2DPosEmb(nn.Module):
         Returns:
             freqs_cis: array of shape (sum(t * height * width), dim//2)
         """
-        if self._freqs_cis is None:
-            self._freqs_cis = self._precompute_freqs_cis()
-
-        shapes = grid_hws.tolist()
+        freqs_cis_full = self._precompute_freqs_cis()
+        shapes = _resolve_hw_shapes(grid_hws, grid_shapes)
         assert all(
             1 <= h <= self.max_height and 1 <= w <= self.max_width for h, w in shapes
         ), (
@@ -354,11 +366,7 @@ class Rope2DPosEmb(nn.Module):
 
         freqs_cis_list = []
         for h, w in shapes:
-            # Get the slice of precomputed frequencies for this shape
-            shape_freqs = self._freqs_cis[:h, :w]
-            # Reshape to flatten the spatial dimensions
-            shape_freqs = shape_freqs.reshape(-1, self.dim // 2)
-            freqs_cis_list.append(shape_freqs)
+            freqs_cis_list.append(freqs_cis_full[:h, :w].reshape(-1, self.dim // 2))
 
         freqs_cis = mx.concatenate(freqs_cis_list, axis=0)
         return freqs_cis
@@ -366,19 +374,24 @@ class Rope2DPosEmb(nn.Module):
 
 def patch_merger(
     x: mx.array,
-    grid_hws: mx.array,
+    grid_hws: Sequence[Tuple[int, int]],
     merge_kernel_size: list[int, int] = (2, 2),
+    grid_shapes=None,
 ) -> List[mx.array]:
     d_model = x.shape[-1]
+    kernel_height, kernel_width = merge_kernel_size
+    shapes = _resolve_hw_shapes(grid_hws, grid_shapes)
 
+    lengths = [h * w for h, w in shapes]
+    split_points = []
+    running = 0
+    for length in lengths[:-1]:
+        running += length
+        split_points.append(running)
+
+    sequences = mx.split(x, split_points, axis=0) if split_points else [x]
     outputs = []
-    pre_sum = 0
-    for x_shape in grid_hws.tolist():
-        height, width = x_shape[0], x_shape[1]
-        # Get the current sequence
-        seq = x[pre_sum : pre_sum + height * width]
-        # Reshape along self.merge_kernel_size and concat to the last dimension
-        kernel_height, kernel_width = merge_kernel_size
+    for seq, (height, width) in zip(sequences, shapes):
         new_height, new_width = height // kernel_height, width // kernel_width
         reshaped_seq = seq.reshape(
             new_height, kernel_height, new_width, kernel_width, d_model
@@ -388,7 +401,6 @@ def patch_merger(
             new_height * new_width, kernel_height * kernel_width, -1
         )
         outputs.append(padded_seq)
-        pre_sum += height * width
 
     return outputs
 
@@ -423,13 +435,15 @@ class VisionModel(nn.Module):
         hidden_states: mx.array,
         grid_thw: mx.array,
         output_hidden_states: Optional[bool] = None,
+        grid_shapes: Optional[List[Tuple[int, int]]] = None,
     ) -> mx.array:
 
-        hidden_states = self.patch_embed(hidden_states, grid_thw)
-        rotary_pos_emb = self.rope_pos_emb.get_freqs_cis(grid_thw)
-
-        # Assuming grid_thw has shape (batch_size, 3)
-        batch_size = grid_thw.shape[0]
+        hidden_states = self.patch_embed(
+            hidden_states, grid_thw, grid_shapes=grid_shapes
+        )
+        rotary_pos_emb = self.rope_pos_emb.get_freqs_cis(
+            grid_thw, grid_shapes=grid_shapes
+        )
 
         # Calculate cu_seqlens for each item in the batch
         lengths = mx.concatenate(
@@ -439,12 +453,16 @@ class VisionModel(nn.Module):
             )
         )
         cu_seqlens = mx.cumsum(lengths.astype(mx.int32), axis=0)
+        attention_mask = make_block_attention_mask(cu_seqlens, hidden_states.shape[0])
 
         encoder_states = (hidden_states,) if output_hidden_states else None
 
         for blk in self.blocks:
             hidden_states = blk(
-                hidden_states, cu_seqlens=cu_seqlens, rotary_pos_emb=rotary_pos_emb
+                hidden_states,
+                cu_seqlens=cu_seqlens,
+                rotary_pos_emb=rotary_pos_emb,
+                attention_mask=attention_mask,
             )
             if output_hidden_states:
                 encoder_states = encoder_states + (hidden_states,)
@@ -452,7 +470,10 @@ class VisionModel(nn.Module):
         hidden_states = self.final_layernorm(hidden_states)
 
         hidden_states = patch_merger(
-            hidden_states, grid_thw, merge_kernel_size=self.merge_kernel_size
+            hidden_states,
+            grid_thw,
+            merge_kernel_size=self.merge_kernel_size,
+            grid_shapes=grid_shapes,
         )
 
         return hidden_states

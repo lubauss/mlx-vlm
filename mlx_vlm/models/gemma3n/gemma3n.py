@@ -3,6 +3,8 @@ from typing import Optional
 import mlx.core as mx
 import mlx.nn as nn
 
+from ..base import InputEmbeddingsFeatures
+from . import processing_gemma3n  # noqa: F401
 from .audio import AudioModel
 from .config import ModelConfig, TextConfig
 from .language import Gemma3nRMSNorm, LanguageModel
@@ -113,11 +115,10 @@ class Model(nn.Module):
         self,
         input_ids: Optional[mx.array] = None,
         pixel_values: Optional[mx.array] = None,
-        input_features: Optional[mx.array] = None,
-        input_features_mask: Optional[mx.array] = None,
         **kwargs,
     ):
-
+        input_features = kwargs.get("input_features", None)
+        input_features_mask = kwargs.get("input_features_mask", None)
         inputs_embeds = self.language_model.model.embed_tokens(input_ids)
 
         per_layer_inputs_mask = mx.logical_and(
@@ -130,7 +131,9 @@ class Model(nn.Module):
             per_layer_inputs_tokens
         )
         if pixel_values is None and input_features is None:
-            return inputs_embeds, per_layer_inputs
+            return InputEmbeddingsFeatures(
+                inputs_embeds=inputs_embeds, per_layer_inputs=per_layer_inputs
+            )
 
         if input_ids is not None:
 
@@ -164,9 +167,13 @@ class Model(nn.Module):
 
         # Vision features
         if pixel_values is not None:
-            image_features = self.get_image_features(
-                pixel_values, self.vision_tower, self.config, self.embed_vision
-            )
+            cached = kwargs.get("cached_image_features", None)
+            if cached is not None:
+                image_features = cached
+            else:
+                image_features = self.get_image_features(
+                    pixel_values, self.vision_tower, self.config, self.embed_vision
+                )
 
             modality = "image"
             inputs_embeds = self.merge_multimodal_and_text(
@@ -217,7 +224,9 @@ class Model(nn.Module):
                 modality=modality,
             )
 
-        return inputs_embeds, per_layer_inputs
+        return InputEmbeddingsFeatures(
+            inputs_embeds=inputs_embeds, per_layer_inputs=per_layer_inputs
+        )
 
     def get_audio_features(self, input_features, input_features_mask):
         audio_outputs, audio_mask = self.audio_tower(
@@ -283,27 +292,34 @@ class Model(nn.Module):
     def __call__(
         self,
         input_ids: mx.array,
-        pixel_values: mx.array,
+        pixel_values: Optional[mx.array] = None,
         mask: Optional[mx.array] = None,
         cache: Optional[mx.array] = None,
         **kwargs,
     ):
-        # Audio features
-        input_features = kwargs.pop("input_features", None)
-        input_features_mask = kwargs.pop("input_features_mask", None)
-        inputs_embeds, per_layer_inputs = self.get_input_embeddings(
+        inputs_embeds = kwargs.pop("inputs_embeds", None)
+        if inputs_embeds is not None:
+            per_layer_inputs = kwargs.pop("per_layer_inputs", None)
+            return self.language_model(
+                input_ids=input_ids,
+                cache=cache,
+                mask=mask,
+                inputs_embeds=inputs_embeds,
+                per_layer_inputs=per_layer_inputs,
+                **kwargs,
+            )
+
+        input_embeddings_features = self.get_input_embeddings(
             input_ids=input_ids,
             pixel_values=pixel_values,
-            input_features=input_features,
-            input_features_mask=input_features_mask,
             **kwargs,
         )
 
         logits = self.language_model(
             input_ids=None,
             cache=cache,
-            inputs_embeds=inputs_embeds,
-            per_layer_inputs=per_layer_inputs,
+            inputs_embeds=input_embeddings_features.inputs_embeds,
+            per_layer_inputs=input_embeddings_features.per_layer_inputs,
         )
         return logits
 
@@ -316,6 +332,9 @@ class Model(nn.Module):
             else:
                 sanitized_weights[k] = v
         return sanitized_weights
+
+    def make_cache(self):
+        return self.language_model.make_cache()
 
     @property
     def layers(self):

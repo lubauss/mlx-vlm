@@ -3,7 +3,9 @@ from typing import List, Optional, Tuple, Union
 import mlx.core as mx
 import mlx.nn as nn
 
+from ..base import InputEmbeddingsFeatures
 from ..pixtral import VisionModel
+from . import processing_mistral3  # noqa: F401
 from .config import ModelConfig
 from .language import LanguageModel
 
@@ -124,14 +126,31 @@ class Mistral3PatchMerger(nn.Module):
     def __call__(self, image_features: mx.array, image_sizes: mx.array) -> mx.array:
 
         image_sizes = [
-            (image_size[0] // self.patch_size, image_size[1] // self.patch_size)
+            (
+                int(
+                    image_size[0].item()
+                    if hasattr(image_size[0], "item")
+                    else image_size[0]
+                )
+                // self.patch_size,
+                int(
+                    image_size[1].item()
+                    if hasattr(image_size[1], "item")
+                    else image_size[1]
+                )
+                // self.patch_size,
+            )
             for image_size in image_sizes
         ]
 
         tokens_per_image = [h * w for h, w in image_sizes]
         d = image_features.shape[-1]
-        image_features = image_features.astype(mx.bfloat16)
-        image_sizes = mx.array(image_sizes)
+        if image_features.ndim == 3 and image_features.shape[0] == 1:
+            image_features = image_features.squeeze(0)
+        if image_features.ndim != 2:
+            raise ValueError(
+                f"Expected image_features to be 2D [tokens, dim], got shape {image_features.shape}"
+            )
 
         # Split the image features into chunks based on tokens_per_image
         split_indices = []
@@ -141,35 +160,33 @@ class Mistral3PatchMerger(nn.Module):
             current_index += tokens
 
         # Perform the split
-        chunks = mx.split(image_features, split_indices[:-1], axis=1)
+        chunks = mx.split(image_features, split_indices[:-1], axis=0)
 
         permuted_tensor = []
         for image_index, image_tokens in enumerate(chunks):
-
             # Reshape image_tokens into a 2D grid
-            if image_tokens.shape[1] > 0:
-                h, w = image_sizes[image_index].tolist()
-
-                image_grid = image_tokens.reshape(h, w, d).transpose(2, 0, 1)[None, ...]
-
-                grid = unfold(
-                    image_grid,
-                    kernel_size=self.spatial_merge_size,
-                    stride=self.spatial_merge_size,
-                )
-                grid = grid.reshape(d * self.spatial_merge_size**2, -1).T
-                permuted_tensor.append(grid)
+            h, w = image_sizes[image_index]
+            image_grid = image_tokens.reshape(h, w, d).transpose(2, 0, 1)[None, ...]
+            grid = unfold(
+                image_grid,
+                kernel_size=self.spatial_merge_size,
+                stride=self.spatial_merge_size,
+            )
+            grid = grid.reshape(d * self.spatial_merge_size**2, -1).T
+            permuted_tensor.append(grid)
 
         image_features = mx.concatenate(permuted_tensor, axis=0)
         image_features = self.merging_layer(image_features)
-        return image_features[None, ...]
+        return image_features
 
 
 class Mistral3MultiModalProjector(nn.Module):
     def __init__(self, config: ModelConfig):
         super().__init__()
 
-        self.norm = nn.RMSNorm(config.vision_config.hidden_size)
+        self.norm = nn.RMSNorm(
+            config.vision_config.hidden_size, eps=config.text_config.rms_norm_eps
+        )
         self.patch_merger = Mistral3PatchMerger(config)
 
         num_feature_layers = (
@@ -218,37 +235,48 @@ class Model(nn.Module):
         image_sizes = kwargs.get("image_sizes", None)
 
         if pixel_values is None:
-            return self.language_model.model.embed_tokens(input_ids)
+            return InputEmbeddingsFeatures(
+                inputs_embeds=self.language_model.model.embed_tokens(input_ids)
+            )
 
         # Get the input embeddings from the language model
         inputs_embeds = self.language_model.model.embed_tokens(input_ids)
 
-        # Get the output hidden states from the vision model
-        if isinstance(pixel_values, list):
-            pixel_values = mx.concatenate(
-                [mx.array(pv)[None, ...] for pv in pixel_values], axis=0
+        cached = kwargs.get("cached_image_features", None)
+        if cached is not None:
+            image_features = cached
+        else:
+            # Get the output hidden states from the vision model
+            if isinstance(pixel_values, list):
+                pixel_values = mx.concatenate(
+                    [mx.array(pv)[None, ...] for pv in pixel_values], axis=0
+                )
+            if pixel_values.ndim == 3:
+                pixel_values = pixel_values[None, ...]
+
+            *_, hidden_states = self.vision_tower(
+                pixel_values.transpose(0, 2, 3, 1),
+                output_hidden_states=True,
+                image_sizes=image_sizes,
             )
-        if pixel_values.ndim == 3:
-            pixel_values = pixel_values[None, ...]
+            # Select the hidden states from the desired layer
+            selected_image_feature = hidden_states[self.vision_feature_layer]
+            if (
+                selected_image_feature.ndim == 3
+                and selected_image_feature.shape[0] == 1
+            ):
+                selected_image_feature = selected_image_feature.squeeze(0)
 
-        # Pass pixel_values as list of images, as each image is individually run through conv2d and position encoding
-        # Reference code from transformers: https://github.com/huggingface/transformers/blob/main/src/transformers/models/pixtral/modeling_pixtral.py#L479C9-L479C21
-        # and mistral_inference: https://github.com/mistralai/mistral-inference/blob/main/src/mistral_inference/vision_encoder.py#L85
-        *_, hidden_states = self.vision_tower(
-            pixel_values.transpose(0, 2, 3, 1),
-            output_hidden_states=True,
-        )
-        # Select the hidden states from the desired layer
-        selected_image_feature = hidden_states[self.vision_feature_layer]
-
-        # Pass image features through the multi-modal projector
-        image_features = self.multi_modal_projector(selected_image_feature, image_sizes)
+            # Pass image features through the multi-modal projector
+            image_features = self.multi_modal_projector(
+                selected_image_feature, image_sizes
+            )
 
         # Insert special image tokens in the input_ids
         final_inputs_embeds = self.merge_input_ids_with_image_features(
             self.config.image_token_index, image_features, inputs_embeds, input_ids
         )
-        return final_inputs_embeds
+        return InputEmbeddingsFeatures(inputs_embeds=final_inputs_embeds)
 
     @staticmethod
     def merge_input_ids_with_image_features(
@@ -328,14 +356,21 @@ class Model(nn.Module):
         cache=None,
         **kwargs,
     ):
-        input_embddings = self.get_input_embeddings(input_ids, pixel_values, **kwargs)
+        input_embeddings_features = self.get_input_embeddings(
+            input_ids, pixel_values, **kwargs
+        )
         logits = self.language_model(
-            input_ids, cache=cache, inputs_embeds=input_embddings
+            input_ids,
+            cache=cache,
+            inputs_embeds=input_embeddings_features.inputs_embeds,
         )
         return logits
 
     def sanitize(self, weights):
         def transform_key(key):
+            if key.startswith(("model.vision_tower.", "model.multi_modal_projector.")):
+                key = key[len("model.") :]
+
             if "vision_tower" in key and "vision_model" not in key:
                 if "transformer" in key:
                     key = key.replace("vision_tower", "vision_tower.vision_model")
@@ -369,7 +404,56 @@ class Model(nn.Module):
 
             return key
 
-        return {transform_key(k): v for k, v in weights.items()}
+        # FP8 dequantization helper
+        def dequant(weight, scale_inv):
+            dtype = mx.bfloat16
+            weight = mx.from_fp8(weight, dtype=dtype)
+
+            # Handle different scale_inv shapes:
+            # - Scalar (0-dim): per-tensor scaling
+            # - 2D: block-wise scaling for 2D weights
+            if scale_inv.ndim == 0:
+                # Per-tensor scaling (scalar)
+                return (weight * scale_inv).astype(dtype)
+            elif weight.ndim == 2:
+                # 2D block-wise scaling
+                bs = 128  # block size
+                m, n = weight.shape
+                pad_bottom = (-m) % bs
+                pad_side = (-n) % bs
+                if pad_bottom > 0 or pad_side > 0:
+                    weight = mx.pad(weight, ((0, pad_bottom), (0, pad_side)))
+                weight = weight.reshape(
+                    (m + pad_bottom) // bs, bs, (n + pad_side) // bs, bs
+                )
+                weight = (weight * scale_inv[:, None, :, None]).reshape(
+                    m + pad_bottom, n + pad_side
+                )
+                return weight[:m, :n].astype(dtype)
+            else:
+                # 3D+ tensors (e.g., fused expert weights): broadcast multiply
+                return (weight * scale_inv).astype(dtype)
+
+        # Transform keys first
+        weights = {transform_key(k): v for k, v in weights.items()}
+
+        # Dequantize FP8 weights
+        new_weights = {}
+        for k, v in weights.items():
+            if k.endswith("_scale_inv"):
+                continue  # Skip scale_inv, will be used during dequantization
+            weight_scale_key = f"{k}_scale_inv"
+            if weight_scale_key in weights:
+                scale_inv = weights[weight_scale_key]
+                new_weights[k] = dequant(v, scale_inv)
+            else:
+                new_weights[k] = v
+
+        return new_weights
+
+    @property
+    def quant_predicate(self):
+        return self.language_model.quant_predicate
 
     @property
     def layers(self):

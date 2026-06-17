@@ -3,6 +3,8 @@ from typing import Optional
 import mlx.core as mx
 import mlx.nn as nn
 
+from ..base import InputEmbeddingsFeatures
+from . import processing_paligemma  # noqa: F401
 from .config import ModelConfig
 from .language import LanguageModel
 from .vision import VisionModel
@@ -37,26 +39,35 @@ class Model(nn.Module):
         input_ids: Optional[mx.array] = None,
         pixel_values: Optional[mx.array] = None,
         mask: Optional[mx.array] = None,
+        **kwargs,
     ):
         if pixel_values is None:
-            return self.language_model.model.embed_tokens(input_ids), None
+            return InputEmbeddingsFeatures(
+                inputs_embeds=self.language_model.model.embed_tokens(input_ids)
+            )
 
         inputs_embeds = self.language_model.model.embed_tokens(input_ids)
 
-        hidden_state, _, _ = self.vision_tower(
-            pixel_values.transpose(0, 2, 3, 1).astype(inputs_embeds.dtype),
-            output_hidden_states=True,
-        )
+        cached = kwargs.get("cached_image_features", None)
+        if cached is not None:
+            image_features = cached
+        else:
+            hidden_state, _, _ = self.vision_tower(
+                pixel_values.transpose(0, 2, 3, 1).astype(inputs_embeds.dtype),
+                output_hidden_states=True,
+            )
 
-        image_features = hidden_state[None, :].astype(pixel_values.dtype)
-        image_features = self.multi_modal_projector(image_features)
+            image_features = hidden_state[None, :].astype(pixel_values.dtype)
+            image_features = self.multi_modal_projector(image_features)
 
         final_inputs_embeds, final_attention_mask_4d = (
             self._prepare_inputs_for_multimodal(
                 image_features, inputs_embeds, input_ids, mask
             )
         )
-        return final_inputs_embeds, final_attention_mask_4d
+        return InputEmbeddingsFeatures(
+            inputs_embeds=final_inputs_embeds, attention_mask_4d=final_attention_mask_4d
+        )
 
     def _prepare_inputs_for_multimodal(
         self, image_features, inputs_embeds, input_ids, attention_mask
@@ -119,9 +130,11 @@ class Model(nn.Module):
         cache: Optional[mx.array] = None,
         **kwargs,
     ):
-        input_embeddings, final_attention_mask_4d = self.get_input_embeddings(
+        input_embeddings_features = self.get_input_embeddings(
             input_ids, pixel_values, mask
         )
+        input_embeddings = input_embeddings_features.inputs_embeds
+        final_attention_mask_4d = input_embeddings_features.attention_mask_4d
 
         logits = self.language_model(
             inputs=input_ids,
