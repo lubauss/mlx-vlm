@@ -3,724 +3,30 @@ import importlib
 import inspect
 import json
 import logging
-from concurrent.futures import ThreadPoolExecutor, as_completed
+import math
+import struct
 from io import BytesIO
 from pathlib import Path
 from textwrap import dedent
 from typing import Any, Dict, List, Optional, Tuple, Union
 
-# Configurable parallel image loading settings
-# PARALLEL_IMAGE_WORKERS: Number of threads for parallel image loading/preprocessing
-# Set to 0 to disable parallel loading (sequential behavior)
-# Set to None to use default (min(32, cpu_count + 4))
-PARALLEL_IMAGE_WORKERS = None  # None = auto, 0 = disabled
-
-# Vision Embedding Cache (F10 optimization)
-# Caches vision encoder output to skip re-encoding same images
-# VISION_CACHE_ENABLED: Enable/disable vision embedding caching
-# VISION_CACHE_MAX_SIZE: Maximum number of cached embeddings (LRU eviction)
-VISION_CACHE_ENABLED = True
-VISION_CACHE_MAX_SIZE = 50  # Cache up to 50 different images
-
-# Global vision embedding cache (LRU-style dict)
-_vision_embedding_cache: Dict[str, Tuple[Any, Any]] = {}
-_vision_cache_order: List[str] = []  # Track access order for LRU
-
-
-def _hash_pixel_values(pixel_values) -> str:
-    """Create a hash key for pixel_values tensor for cache lookup."""
-    import hashlib
-    # Use shape + sample of values for fast hashing
-    shape_str = str(pixel_values.shape)
-    # Sample first, middle, last values for uniqueness
-    flat = pixel_values.reshape(-1)
-    n = flat.size
-    if n > 100:
-        # Sample 100 evenly spaced values
-        indices = [0, n//4, n//2, 3*n//4, n-1]
-        sample = [float(flat[i]) for i in indices]
-    else:
-        sample = [float(flat[i]) for i in range(min(10, n))]
-    sample_str = str(sample)
-    combined = f"{shape_str}_{sample_str}"
-    return hashlib.md5(combined.encode()).hexdigest()
-
-
-def get_cached_vision_embedding(pixel_values, cache_key: str = None):
-    """
-    Get cached vision embedding if available.
-
-    Args:
-        pixel_values: The pixel values tensor
-        cache_key: Optional pre-computed cache key
-
-    Returns:
-        Tuple of (hidden_states, deepstack_embeds) if cached, None otherwise
-    """
-    if not VISION_CACHE_ENABLED:
-        return None
-
-    if cache_key is None:
-        cache_key = _hash_pixel_values(pixel_values)
-
-    if cache_key in _vision_embedding_cache:
-        # Move to end for LRU
-        if cache_key in _vision_cache_order:
-            _vision_cache_order.remove(cache_key)
-        _vision_cache_order.append(cache_key)
-        return _vision_embedding_cache[cache_key]
-
-    return None
-
-
-def cache_vision_embedding(pixel_values, hidden_states, deepstack_embeds=None, cache_key: str = None):
-    """
-    Cache vision embedding for future reuse.
-
-    Args:
-        pixel_values: The pixel values tensor (used for key if cache_key not provided)
-        hidden_states: Vision encoder output
-        deepstack_embeds: Optional deepstack embeddings
-        cache_key: Optional pre-computed cache key
-    """
-    if not VISION_CACHE_ENABLED:
-        return
-
-    if cache_key is None:
-        cache_key = _hash_pixel_values(pixel_values)
-
-    # LRU eviction if at capacity
-    while len(_vision_embedding_cache) >= VISION_CACHE_MAX_SIZE:
-        if _vision_cache_order:
-            oldest_key = _vision_cache_order.pop(0)
-            _vision_embedding_cache.pop(oldest_key, None)
-        else:
-            # Fallback: clear first item
-            if _vision_embedding_cache:
-                first_key = next(iter(_vision_embedding_cache))
-                del _vision_embedding_cache[first_key]
-            break
-
-    _vision_embedding_cache[cache_key] = (hidden_states, deepstack_embeds)
-    _vision_cache_order.append(cache_key)
-
-
-def clear_vision_cache():
-    """Clear all cached vision embeddings."""
-    global _vision_embedding_cache, _vision_cache_order
-    _vision_embedding_cache.clear()
-    _vision_cache_order.clear()
-
-
-def get_vision_cache_stats() -> Dict[str, Any]:
-    """Get vision cache statistics."""
-    return {
-        "enabled": VISION_CACHE_ENABLED,
-        "size": len(_vision_embedding_cache),
-        "max_size": VISION_CACHE_MAX_SIZE,
-        "keys": list(_vision_embedding_cache.keys()),
-    }
-
-
-# =============================================================================
-# Multimodal KV Cache with Prefix Matching (F10 v3 - LMCache-style approach)
-# =============================================================================
-# This caches the full KV states after the first forward pass (including vision)
-# and supports PREFIX MATCHING for multi-turn conversations.
-#
-# Key features:
-# 1. Cache KV states keyed by (image_hash, token_sequence)
-# 2. On lookup, find longest matching prefix (not just exact match)
-# 3. Restore KV states for prefix, only process new tokens
-# 4. Achieves text-like speedups (10-20x) for multi-turn vision conversations
-
-MULTIMODAL_KV_CACHE_ENABLED = True
-MULTIMODAL_KV_CACHE_MAX_SIZE = 0  # 0 = unlimited (context length is the natural limit)
-MULTIMODAL_KV_CACHE_TTL_SECONDS = 60  # Cache expires after 60s of inactivity (0 = no expiry)
-MULTIMODAL_KV_DEBUG = True  # Enable debug logging for prefix matching
-
-# Cross-Image Prefix Caching with Position-Based Truncation (Option 2)
-# Instead of layer-based recomputation (Option 1 - causes hallucination),
-# we use position-based truncation:
-# - Text tokens BEFORE first image: Safe to reuse (no image dependency)
-# - Image tokens and text AFTER: Must be recomputed with new images
-#
-# This is similar to MPIC (Multimodal Position-Independent Caching) approach:
-# Cache only the "pure text" prefix that doesn't depend on any image content.
-CROSS_IMAGE_CACHING_ENABLED = True  # Enable cross-image prefix matching
-VISION_CRITICAL_LAYERS = 8  # Kept for backward compatibility but not used in Option 2
-
-# Qwen3-VL vision token IDs (used to detect first_image_position)
-QWEN3_VISION_START_TOKEN_ID = 151652  # <|vision_start|>
-QWEN3_IMAGE_TOKEN_ID = 151655          # <|image_pad|>
-
-# Global multimodal KV cache with prefix matching support
-# Structure: {image_hash: [(token_ids, kv_states, num_tokens, first_image_position), ...]}
-# Note: first_image_position = -1 means no images (text-only), otherwise it's the
-# position of the first <|vision_start|> token
-_multimodal_prefix_cache: Dict[str, List[Tuple[List[int], Any, int]]] = {}
-_multimodal_cache_access_order: List[str] = []  # Track image_hash access for LRU
-_multimodal_cache_last_access: float = 0.0  # Timestamp of last cache access
-
-# Hit/miss tracking for cache statistics
-_kv_cache_hits: int = 0
-_kv_cache_misses: int = 0
-_kv_cache_cross_image_hits: int = 0  # Hits from different image context (text prefix reuse)
-_kv_cache_tokens_matched: int = 0  # Total tokens served from cache
-_kv_cache_tokens_total: int = 0    # Total tokens requested
-
-
-def _check_cache_ttl():
-    """Check if cache has expired due to inactivity and clear if needed."""
-    global _multimodal_cache_last_access
-    import time
-
-    if MULTIMODAL_KV_CACHE_TTL_SECONDS <= 0:
-        return  # TTL disabled
-
-    current_time = time.time()
-
-    # If cache exists and has expired, clear it
-    if _multimodal_prefix_cache and _multimodal_cache_last_access > 0:
-        elapsed = current_time - _multimodal_cache_last_access
-        if elapsed > MULTIMODAL_KV_CACHE_TTL_SECONDS:
-            if MULTIMODAL_KV_DEBUG:
-                print(f"[DEBUG] KV Cache EXPIRED: {elapsed:.1f}s since last access (TTL={MULTIMODAL_KV_CACHE_TTL_SECONDS}s)")
-            clear_multimodal_kv_cache()
-
-    # Update last access time
-    _multimodal_cache_last_access = current_time
-
-
-def _get_image_hash(pixel_values) -> str:
-    """Get hash for image only (without text)."""
-    return _hash_pixel_values(pixel_values)
-
-
-def _find_longest_prefix_match(token_ids: List[int], cached_entries: List) -> Tuple[Any, int, int, int]:
-    """
-    Find the longest matching prefix among cached entries.
-
-    Returns:
-        Tuple of (kv_states, num_matched_tokens, entry_index, first_image_position) or (None, 0, -1, -1) if no match
-    """
-    best_match = (None, 0, -1, -1)
-
-    for idx, entry in enumerate(cached_entries):
-        # Handle both old 3-tuple and new 4-tuple format
-        if len(entry) == 4:
-            cached_tokens, kv_states, num_tokens, first_image_pos = entry
-        else:
-            cached_tokens, kv_states, num_tokens = entry
-            first_image_pos = -1  # Unknown for legacy entries
-
-        # Find how many tokens match from the start
-        match_len = 0
-        min_len = min(len(token_ids), len(cached_tokens))
-
-        for i in range(min_len):
-            if token_ids[i] == cached_tokens[i]:
-                match_len += 1
-            else:
-                break
-
-        if MULTIMODAL_KV_DEBUG:
-            print(f"  [DEBUG] Entry {idx}: cached={len(cached_tokens)}, query={len(token_ids)}, match={match_len}, first_img_pos={first_image_pos}")
-            if match_len < len(cached_tokens) and match_len < len(token_ids):
-                # Show where mismatch occurred
-                if match_len < min_len:
-                    print(f"    Mismatch at pos {match_len}: cached={cached_tokens[match_len]}, query={token_ids[match_len]}")
-
-        # We need at least some minimum match to be useful (e.g., 50 tokens)
-        # and the match should be the full cached sequence (we can extend from there)
-        if match_len >= min(50, len(cached_tokens)) and match_len == len(cached_tokens):
-            if match_len > best_match[1]:
-                best_match = (kv_states, match_len, idx, first_image_pos)
-
-    return best_match
-
-
-def get_cached_multimodal_kv_prefix(pixel_values, input_ids) -> Tuple[Any, int, str, bool]:
-    """
-    Get cached KV states with prefix matching for multimodal input.
-
-    This enables multi-turn conversation speedups by finding the longest
-    matching prefix and reusing its KV states.
-
-    Args:
-        pixel_values: Image pixel values
-        input_ids: Text input token IDs
-
-    Returns:
-        Tuple of (kv_states, num_matched_tokens, image_hash, is_position_truncated)
-        - kv_states: Cached KV states for the prefix, or None if no match
-        - num_matched_tokens: Number of tokens covered by the cache
-        - image_hash: Hash of the image for caching new states
-        - is_position_truncated: True if this is a cross-image match with position-based truncation
-    """
-    global _kv_cache_hits, _kv_cache_misses, _kv_cache_cross_image_hits, _kv_cache_tokens_matched, _kv_cache_tokens_total
-
-    if not MULTIMODAL_KV_CACHE_ENABLED:
-        return None, 0, "", False
-
-    # Check TTL and clear expired cache (also updates last access time)
-    _check_cache_ttl()
-
-    image_hash = _get_image_hash(pixel_values)
-
-    # Convert input_ids to list for comparison
-    if hasattr(input_ids, 'tolist'):
-        token_list = input_ids.reshape(-1).tolist()
-    else:
-        token_list = list(input_ids.reshape(-1))
-
-    # Track total tokens requested
-    _kv_cache_tokens_total += len(token_list)
-
-    # First, try exact image hash match (fast path)
-    kv_states, match_len, entry_idx, first_img_pos = None, 0, -1, -1
-    matched_hash = image_hash
-    is_position_truncated = False  # Flag for Option 2 position-based truncation
-
-    if image_hash in _multimodal_prefix_cache:
-        cached_entries = _multimodal_prefix_cache[image_hash]
-        if MULTIMODAL_KV_DEBUG:
-            print(f"[DEBUG] KV Cache lookup (exact): image={image_hash[:8]}, query_len={len(token_list)}, num_entries={len(cached_entries)}")
-        kv_states, match_len, entry_idx, first_img_pos = _find_longest_prefix_match(token_list, cached_entries)
-
-    # Cross-image prefix matching with POSITION-BASED TRUNCATION (Option 2)
-    # Instead of layer-based recomputation (Option 1 - causes hallucination),
-    # we truncate the KV cache to only include positions BEFORE the first image.
-    #
-    # Key insight:
-    # - Text tokens before first image: No image dependency, safe to reuse
-    # - Image tokens and text after: Have image-dependent attention, must recompute
-    #
-    # This is more conservative than layer-based but guarantees accuracy.
-
-    is_cross_image_match = False
-
-    if CROSS_IMAGE_CACHING_ENABLED and kv_states is None and len(_multimodal_prefix_cache) > 0:
-        if MULTIMODAL_KV_DEBUG:
-            print(f"[DEBUG] KV Cache: no exact image match, searching across {len(_multimodal_prefix_cache)} image hashes for position-based reuse...")
-
-        best_cross_match = (None, 0, -1, None, -1)  # (kv_states, match_len, entry_idx, source_hash, first_img_pos)
-
-        for other_hash, other_entries in _multimodal_prefix_cache.items():
-            if other_hash == image_hash:
-                continue  # Already checked
-            cross_kv, cross_len, cross_idx, cross_first_img = _find_longest_prefix_match(token_list, other_entries)
-            if cross_len > best_cross_match[1]:
-                best_cross_match = (cross_kv, cross_len, cross_idx, other_hash, cross_first_img)
-
-        if best_cross_match[0] is not None:
-            full_kv_states, full_match_len, entry_idx, matched_hash, cached_first_img_pos = best_cross_match
-
-            # POSITION-BASED TRUNCATION (Option 2):
-            # Only reuse KV for positions BEFORE the first image token
-            # This ensures we don't carry over any image-dependent attention patterns
-
-            if cached_first_img_pos > 0:
-                # Truncate KV to only include positions [0, first_image_position)
-                truncated_kv_states = []
-                for layer_idx, layer_kv in enumerate(full_kv_states):
-                    if layer_kv is not None:
-                        keys, values = layer_kv[0], layer_kv[1]
-                        # KV shape: [batch, heads, seq_len, head_dim]
-                        truncated_keys = keys[:, :, :cached_first_img_pos, :]
-                        truncated_values = values[:, :, :cached_first_img_pos, :]
-                        # Update offset if present
-                        if len(layer_kv) > 2:
-                            truncated_kv_states.append((truncated_keys, truncated_values, cached_first_img_pos))
-                        else:
-                            truncated_kv_states.append((truncated_keys, truncated_values))
-                    else:
-                        truncated_kv_states.append(None)
-
-                kv_states = truncated_kv_states
-                match_len = cached_first_img_pos  # We only return this many tokens' worth of KV
-                first_img_pos = cached_first_img_pos
-                is_cross_image_match = True
-                is_position_truncated = True
-
-                if MULTIMODAL_KV_DEBUG:
-                    print(f"[DEBUG] KV Cache CROSS-IMAGE HIT (position-based): matched from image hash {matched_hash[:8]}")
-                    print(f"[DEBUG]   Original cached: {full_match_len} tokens")
-                    print(f"[DEBUG]   Truncated to: {match_len} tokens (before first_image_position={cached_first_img_pos})")
-                    print(f"[DEBUG]   Will recompute: positions {cached_first_img_pos} to {len(token_list)-1} ({len(token_list) - cached_first_img_pos} tokens)")
-            else:
-                # No image in cached sequence or position unknown - can't safely truncate
-                # Fall back to full forward pass
-                if MULTIMODAL_KV_DEBUG:
-                    print(f"[DEBUG] KV Cache CROSS-IMAGE: first_image_position={cached_first_img_pos}, cannot truncate - falling back to full forward pass")
-
-    if kv_states is not None:
-        # Update LRU order for the matched hash
-        if matched_hash in _multimodal_cache_access_order:
-            _multimodal_cache_access_order.remove(matched_hash)
-        _multimodal_cache_access_order.append(matched_hash)
-        # Track hit and tokens matched
-        _kv_cache_hits += 1
-        _kv_cache_tokens_matched += match_len
-        if is_cross_image_match:
-            _kv_cache_cross_image_hits += 1
-            # Debug output already printed above
-        elif MULTIMODAL_KV_DEBUG:
-            print(f"[DEBUG] KV Cache HIT: matched {match_len} tokens")
-    else:
-        _kv_cache_misses += 1
-        if MULTIMODAL_KV_DEBUG:
-            print(f"[DEBUG] KV Cache MISS: no prefix match found across {len(_multimodal_prefix_cache)} image hashes")
-
-    return kv_states, match_len, image_hash, is_position_truncated
-
-
-def _find_first_image_position(token_ids: List[int]) -> int:
-    """
-    Find the position of the first image token in the sequence.
-
-    Returns:
-        Position of first <|vision_start|> token, or -1 if no images found.
-    """
-    try:
-        return token_ids.index(QWEN3_VISION_START_TOKEN_ID)
-    except ValueError:
-        return -1  # No image tokens found
-
-
-def cache_multimodal_kv_prefix(image_hash: str, token_ids, kv_states, num_tokens: int):
-    """
-    Cache KV states with prefix matching support.
-
-    IMPORTANT: Call mx.eval() on kv_states before caching to materialize
-    the tensors and break computation graph dependencies.
-
-    Args:
-        image_hash: Hash of the image (from get_cached_multimodal_kv_prefix)
-        token_ids: Token IDs for the sequence
-        kv_states: The KV cache states to store
-        num_tokens: Number of tokens in the cached sequence
-    """
-    if not MULTIMODAL_KV_CACHE_ENABLED:
-        return
-
-    # Check TTL and clear expired cache (also updates last access time)
-    _check_cache_ttl()
-
-    # Convert to list if needed
-    if hasattr(token_ids, 'tolist'):
-        token_list = token_ids.reshape(-1).tolist()
-    else:
-        token_list = list(token_ids.reshape(-1))
-
-    # Find first image position for position-based cross-image caching (Option 2)
-    first_image_position = _find_first_image_position(token_list)
-
-    # Initialize cache for this image if needed
-    if image_hash not in _multimodal_prefix_cache:
-        _multimodal_prefix_cache[image_hash] = []
-
-    # Check if we already have this exact sequence cached
-    for entry in _multimodal_prefix_cache[image_hash]:
-        cached_tokens = entry[0]
-        if cached_tokens == token_list:
-            if MULTIMODAL_KV_DEBUG:
-                print(f"[DEBUG] KV Cache: already cached sequence of {len(token_list)} tokens")
-            return  # Already cached
-
-    # Add new entry with first_image_position
-    _multimodal_prefix_cache[image_hash].append((token_list, kv_states, num_tokens, first_image_position))
-    if MULTIMODAL_KV_DEBUG:
-        print(f"[DEBUG] KV Cache STORE: image={image_hash[:8]}, tokens={len(token_list)}, kv_layers={sum(1 for kv in kv_states if kv is not None)}, first_img_pos={first_image_position}")
-
-    # Update LRU order
-    if image_hash in _multimodal_cache_access_order:
-        _multimodal_cache_access_order.remove(image_hash)
-    _multimodal_cache_access_order.append(image_hash)
-
-    # LRU eviction if at capacity (skip if MAX_SIZE=0 for unlimited)
-    if MULTIMODAL_KV_CACHE_MAX_SIZE > 0:
-        total_entries = sum(len(entries) for entries in _multimodal_prefix_cache.values())
-        while total_entries > MULTIMODAL_KV_CACHE_MAX_SIZE and _multimodal_cache_access_order:
-            oldest_hash = _multimodal_cache_access_order.pop(0)
-            if oldest_hash in _multimodal_prefix_cache:
-                # Remove oldest entry for this image
-                if _multimodal_prefix_cache[oldest_hash]:
-                    _multimodal_prefix_cache[oldest_hash].pop(0)
-                    if not _multimodal_prefix_cache[oldest_hash]:
-                        del _multimodal_prefix_cache[oldest_hash]
-                total_entries = sum(len(entries) for entries in _multimodal_prefix_cache.values())
-
-
-def clear_multimodal_kv_cache():
-    """Clear all cached multimodal KV states."""
-    global _multimodal_prefix_cache, _multimodal_cache_access_order, _multimodal_cache_last_access
-    global _kv_cache_hits, _kv_cache_misses, _kv_cache_cross_image_hits, _kv_cache_tokens_matched, _kv_cache_tokens_total
-    _multimodal_prefix_cache.clear()
-    _multimodal_cache_access_order.clear()
-    _multimodal_cache_last_access = 0.0
-    _kv_cache_hits = 0
-    _kv_cache_misses = 0
-    _kv_cache_cross_image_hits = 0
-    _kv_cache_tokens_matched = 0
-    _kv_cache_tokens_total = 0
-
-
-def get_multimodal_kv_cache_stats() -> Dict[str, Any]:
-    """Get multimodal KV cache statistics."""
-    import time
-    total_entries = sum(len(entries) for entries in _multimodal_prefix_cache.values())
-
-    # Calculate time until expiry
-    if MULTIMODAL_KV_CACHE_TTL_SECONDS > 0 and _multimodal_cache_last_access > 0:
-        elapsed = time.time() - _multimodal_cache_last_access
-        ttl_remaining = max(0, MULTIMODAL_KV_CACHE_TTL_SECONDS - elapsed)
-    else:
-        ttl_remaining = None
-
-    # Calculate hit rate
-    total_lookups = _kv_cache_hits + _kv_cache_misses
-    hit_rate = (_kv_cache_hits / total_lookups * 100) if total_lookups > 0 else 0.0
-    token_reuse_rate = (_kv_cache_tokens_matched / _kv_cache_tokens_total * 100) if _kv_cache_tokens_total > 0 else 0.0
-
-    return {
-        "enabled": MULTIMODAL_KV_CACHE_ENABLED,
-        "num_images": len(_multimodal_prefix_cache),
-        "total_entries": total_entries,
-        "max_size": "unlimited" if MULTIMODAL_KV_CACHE_MAX_SIZE == 0 else MULTIMODAL_KV_CACHE_MAX_SIZE,
-        "ttl_seconds": "disabled" if MULTIMODAL_KV_CACHE_TTL_SECONDS <= 0 else MULTIMODAL_KV_CACHE_TTL_SECONDS,
-        "ttl_remaining": ttl_remaining,
-        "image_hashes": list(_multimodal_prefix_cache.keys()),
-        # Hit/miss tracking
-        "hits": _kv_cache_hits,
-        "misses": _kv_cache_misses,
-        "cross_image_hits": _kv_cache_cross_image_hits,
-        "hit_rate": round(hit_rate, 1),
-        "tokens_matched": _kv_cache_tokens_matched,
-        "tokens_total": _kv_cache_tokens_total,
-        "token_reuse_rate": round(token_reuse_rate, 1),
-    }
-
-
-# =============================================================================
-# Pixel Values Preprocessing Cache (Production Caching - Option 1)
-# =============================================================================
-# Caches the preprocessed pixel_values tensor to skip image loading/preprocessing
-# on repeated requests with the same image. This addresses the gap where image
-# preprocessing (~30-60ms) runs on every request even with KV caching.
-#
-# Key insight: Cloud APIs (Claude Files API, OpenAI) separate "upload/preprocess"
-# from "use in conversation". This cache provides similar benefits locally.
-
-PIXEL_VALUES_CACHE_ENABLED = True
-PIXEL_VALUES_CACHE_MAX_SIZE = 50  # Cache up to 50 different images
-PIXEL_VALUES_CACHE_TTL_SECONDS = 300  # 5 minutes TTL (0 = no expiry)
-PIXEL_VALUES_CACHE_DEBUG = False  # Set True to enable debug logging for cache operations
-
-# Cache structure: {source_hash: (pixel_values, timestamp, original_size)}
-_pixel_values_cache: Dict[str, Tuple[Any, float, Tuple[int, int]]] = {}
-_pixel_values_cache_order: List[str] = []  # LRU order
-
-# PIL Image Cache (forward declaration, used in load_image)
-_pil_image_cache: Dict[str, Any] = {}  # source_hash -> PIL Image
-
-
-def _hash_image_source(source: str) -> str:
-    """
-    Hash an image source (path, URL, or base64) for cache lookup.
-
-    For base64: Use first 2000 chars (enough for uniqueness, fast to hash)
-    For paths/URLs: Hash the full string
-    """
-    import hashlib
-    if len(source) > 2000:
-        # Base64 or very long URL - hash prefix
-        return hashlib.md5(source[:2000].encode()).hexdigest()
-    return hashlib.md5(source.encode()).hexdigest()
-
-
-def get_cached_pixel_values(source: str) -> Optional[Tuple[Any, Tuple[int, int]]]:
-    """
-    Get cached preprocessed pixel_values if available.
-
-    Args:
-        source: Image source (file path, URL, or base64 string)
-
-    Returns:
-        Tuple of (pixel_values, original_size) if cached, None otherwise
-    """
-    if not PIXEL_VALUES_CACHE_ENABLED:
-        return None
-
-    import time
-    cache_key = _hash_image_source(source)
-
-    if cache_key not in _pixel_values_cache:
-        if PIXEL_VALUES_CACHE_DEBUG:
-            print(f"[PIXEL CACHE] MISS: {cache_key[:8]}... (source: {source[:50]}...)")
-        return None
-
-    pixel_values, timestamp, original_size = _pixel_values_cache[cache_key]
-
-    # Check TTL
-    if PIXEL_VALUES_CACHE_TTL_SECONDS > 0:
-        elapsed = time.time() - timestamp
-        if elapsed > PIXEL_VALUES_CACHE_TTL_SECONDS:
-            # Expired - remove from cache
-            _pixel_values_cache.pop(cache_key, None)
-            if cache_key in _pixel_values_cache_order:
-                _pixel_values_cache_order.remove(cache_key)
-            if PIXEL_VALUES_CACHE_DEBUG:
-                print(f"[PIXEL CACHE] EXPIRED: {cache_key[:8]}... (elapsed: {elapsed:.1f}s)")
-            return None
-
-    # LRU update
-    if cache_key in _pixel_values_cache_order:
-        _pixel_values_cache_order.remove(cache_key)
-    _pixel_values_cache_order.append(cache_key)
-
-    if PIXEL_VALUES_CACHE_DEBUG:
-        print(f"[PIXEL CACHE] HIT: {cache_key[:8]}... (size: {original_size})")
-
-    return pixel_values, original_size
-
-
-def cache_pixel_values(source: str, pixel_values: Any, original_size: Tuple[int, int]):
-    """
-    Cache preprocessed pixel_values for an image source.
-
-    Args:
-        source: Image source (file path, URL, or base64 string)
-        pixel_values: Preprocessed pixel values tensor
-        original_size: Original image size (height, width)
-    """
-    if not PIXEL_VALUES_CACHE_ENABLED:
-        return
-
-    import time
-    cache_key = _hash_image_source(source)
-
-    # LRU eviction if at capacity
-    while PIXEL_VALUES_CACHE_MAX_SIZE > 0 and len(_pixel_values_cache) >= PIXEL_VALUES_CACHE_MAX_SIZE:
-        if _pixel_values_cache_order:
-            oldest = _pixel_values_cache_order.pop(0)
-            _pixel_values_cache.pop(oldest, None)
-            if PIXEL_VALUES_CACHE_DEBUG:
-                print(f"[PIXEL CACHE] EVICT: {oldest[:8]}...")
-        else:
-            break
-
-    # Evaluate tensor before caching (break computation graph)
-    mx.eval(pixel_values)
-
-    _pixel_values_cache[cache_key] = (pixel_values, time.time(), original_size)
-    _pixel_values_cache_order.append(cache_key)
-
-    if PIXEL_VALUES_CACHE_DEBUG:
-        print(f"[PIXEL CACHE] STORE: {cache_key[:8]}... (size: {original_size}, shape: {pixel_values.shape})")
-
-
-def clear_pixel_values_cache():
-    """Clear all cached pixel values and PIL images."""
-    global _pixel_values_cache, _pixel_values_cache_order, _pil_image_cache
-    global _pil_cache_hits, _pil_cache_misses
-    _pixel_values_cache.clear()
-    _pixel_values_cache_order.clear()
-    _pil_image_cache.clear()
-    _pil_cache_hits = 0
-    _pil_cache_misses = 0
-    if PIXEL_VALUES_CACHE_DEBUG:
-        print("[PIXEL CACHE] CLEARED (pixel_values + PIL images)")
-
-
-def get_pixel_values_cache_stats() -> Dict[str, Any]:
-    """Get pixel values cache statistics."""
-    import time
-
-    # Calculate TTL remaining for each entry
-    entries_info = []
-    current_time = time.time()
-    for key, (pv, timestamp, size) in _pixel_values_cache.items():
-        if PIXEL_VALUES_CACHE_TTL_SECONDS > 0:
-            ttl_remaining = max(0, PIXEL_VALUES_CACHE_TTL_SECONDS - (current_time - timestamp))
-        else:
-            ttl_remaining = None
-        entries_info.append({
-            "key": key[:8],
-            "size": size,
-            "shape": tuple(pv.shape) if hasattr(pv, 'shape') else None,
-            "ttl_remaining": ttl_remaining,
-        })
-
-    return {
-        "enabled": PIXEL_VALUES_CACHE_ENABLED,
-        "size": len(_pixel_values_cache),
-        "max_size": PIXEL_VALUES_CACHE_MAX_SIZE,
-        "ttl_seconds": PIXEL_VALUES_CACHE_TTL_SECONDS,
-        "entries": entries_info,
-    }
-
-
-def get_pil_cache_stats() -> Dict[str, Any]:
-    """Get PIL image cache statistics."""
-    total_lookups = _pil_cache_hits + _pil_cache_misses
-    hit_rate = (_pil_cache_hits / total_lookups * 100) if total_lookups > 0 else 0.0
-
-    return {
-        "size": len(_pil_image_cache),
-        "max_size": _pil_image_cache_max_size,
-        "hits": _pil_cache_hits,
-        "misses": _pil_cache_misses,
-        "hit_rate": round(hit_rate, 1),
-    }
-
-
-# Legacy compatibility - keep old functions working
-def _hash_multimodal_input(pixel_values, input_ids) -> str:
-    """Legacy: Create a hash key for exact match (deprecated, use prefix matching)."""
-    import hashlib
-    image_hash = _hash_pixel_values(pixel_values)
-    if hasattr(input_ids, 'tolist'):
-        token_list = input_ids.reshape(-1).tolist()
-    else:
-        token_list = list(input_ids.reshape(-1))
-    prefix_tokens = token_list[:100]
-    text_hash = hashlib.md5(str(prefix_tokens).encode()).hexdigest()[:8]
-    return f"{image_hash}_{text_hash}_{len(token_list)}"
-
-
-def get_cached_multimodal_kv(pixel_values, input_ids, cache_key: str = None):
-    """Legacy: Get cached KV states (exact match only, deprecated)."""
-    kv_states, match_len, _ = get_cached_multimodal_kv_prefix(pixel_values, input_ids)
-    if hasattr(input_ids, 'size'):
-        total_tokens = input_ids.size
-    else:
-        total_tokens = len(input_ids.reshape(-1))
-    # Only return if exact match
-    if match_len == total_tokens:
-        return kv_states, match_len
-    return None, 0
-
-
-def cache_multimodal_kv(pixel_values, input_ids, kv_states, num_tokens: int, cache_key: str = None):
-    """Legacy: Cache KV states (deprecated, use cache_multimodal_kv_prefix)."""
-    image_hash = _get_image_hash(pixel_values)
-    cache_multimodal_kv_prefix(image_hash, input_ids, kv_states, num_tokens)
-
-
 import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 import requests
-import soundfile as sf
+import safetensors
 from huggingface_hub import snapshot_download
-from mlx.utils import tree_flatten
+from mlx.utils import tree_flatten, tree_map
 from PIL import Image, ImageOps
-from transformers import AutoProcessor, PreTrainedTokenizer, PreTrainedTokenizerFast
+from transformers import AutoProcessor
+from transformers.processing_utils import ProcessorMixin
 
 from .models.base import BaseImageProcessor
 from .tokenizer_utils import load_tokenizer
-from .trainer import apply_lora_layers
+from .trainer.utils import apply_lora_layers
+
+# Modes that support activation quantization
+ACTIVATION_QUANTIZATION_MODES = {"nvfp4", "mxfp8"}
 
 # Constants
 MODEL_REMAPPING = {
@@ -730,11 +36,284 @@ MODEL_REMAPPING = {
     "lfm2-vl": "lfm2_vl",
     "cohere2_vision": "aya_vision",
     "jvlm": "jina_vlm",
+    "phi4-siglip": "phi4_siglip",
+    "sam3_video": "sam3",
+    "sam3.1_video": "sam3_1",
+    "granite-vision": "granite_vision",
+    "granite4-vision": "granite4_vision",
+    "granite4_vision": "granite4_vision",
+    "rf-detr": "rfdetr",
+    "falcon-perception": "falcon_perception",
+    "nemotronh_nano_omni_reasoning_v3": "nemotron_h_nano_omni",
+    "cohere2moe": "cohere2_moe",
 }
 
 MAX_FILE_SIZE_GB = 5
 
 MODEL_CONVERSION_DTYPES = ["float16", "bfloat16", "float32"]
+
+SAFETENSORS_DTYPE_FALLBACKS = {"F8_E8M0": "U8"}
+
+GENERATION_CONFIG_DEFAULT_KEYS = (
+    "eos_token_id",
+    "temperature",
+    "top_p",
+    "top_k",
+    "do_sample",
+)
+
+
+def apply_generation_config_defaults(model_config, config: dict):
+    for key in GENERATION_CONFIG_DEFAULT_KEYS:
+        if key in config:
+            setattr(model_config, key, config[key])
+    return model_config
+
+
+def _merge_generation_config(config: dict, generation_config: dict) -> None:
+    if not isinstance(generation_config, dict) or not generation_config:
+        return
+
+    config["generation_config"] = generation_config
+    for key in GENERATION_CONFIG_DEFAULT_KEYS:
+        if key in generation_config:
+            config[key] = generation_config[key]
+
+
+def _e4m3_decode_table() -> mx.array:
+    """Return a 256-entry ``float32`` LUT mapping every E4M3FN byte to its value.
+
+    OCP ``E4M3FN``: 1 sign / 4 exponent (bias 7) / 3 mantissa bits,
+    no infinities, and ``(exp=15, mant=7)`` reserved for NaN (max finite
+    magnitude is therefore 448). This matches the byte convention MLX uses for
+    ``nvfp4`` scales (verified empirically).
+    """
+    table = []
+    for byte in range(256):
+        sign = (byte >> 7) & 1
+        exponent = (byte >> 3) & 0xF
+        mantissa = byte & 0x7
+        if exponent == 0:
+            value = (mantissa / 8.0) * 2.0**-6  # subnormal
+        elif exponent == 15 and mantissa == 7:
+            value = float("nan")
+        else:
+            value = (1.0 + mantissa / 8.0) * 2.0 ** (exponent - 7)
+        table.append(-value if sign else value)
+    return mx.array(table, dtype=mx.float32)
+
+
+# Built once; reused by every NVFP4 fold.
+_E4M3_DECODE_LUT = _e4m3_decode_table()
+
+
+def _f32_to_e4m3(x: mx.array) -> mx.array:
+    """Encode non-negative ``float32`` values to ``E4M3FN`` bytes.
+
+    Pure-MLX bit manipulation (MLX exposes no float8 dtype). Saturates to 448
+    on overflow and flushes to the subnormal grid / zero on underflow. Inputs
+    are assumed ``>= 0`` (NVFP4 group scales are magnitudes), so the sign bit is
+    always 0.
+    """
+    x = mx.maximum(x.astype(mx.float32), 0.0)
+    bits = x.view(mx.uint32)
+    fexp = (bits >> 23) & 0xFF  # fp32 exponent, bias 127
+    fman = bits & 0x7FFFFF  # fp32 mantissa, 23 bits
+
+    # Normal path: target E4M3 biased exponent e = (fexp - 127) + 7.
+    exponent = fexp.astype(mx.int32) - 120
+    drop = 20  # 23 -> 3 mantissa bits
+    round_bit = (fman >> (drop - 1)) & 1
+    sticky = (fman & ((1 << (drop - 1)) - 1)) != 0
+    mantissa = fman >> drop
+    roundup = round_bit & (sticky.astype(mx.uint32) | (mantissa & 1))
+    mantissa = mantissa + roundup
+    carry = mantissa >> 3  # mantissa overflowed past 7 -> bump exponent
+    mantissa = mantissa & 0x7
+    exponent = exponent + carry.astype(mx.int32)
+
+    # Saturate: e > 15, or the NaN slot (e == 15, mant == 7), clamps to 448.
+    over = (exponent > 15) | ((exponent == 15) & (mantissa == 7))
+    exponent = mx.where(over, mx.array(15, mx.int32), exponent)
+    mantissa = mx.where(over, mx.array(6, mx.uint32), mantissa)
+    normal_byte = (exponent.astype(mx.uint32) << 3) | mantissa
+    normal_valid = exponent >= 1
+
+    # Subnormal path: value = m * 2^-9, so m = round(x * 512) (RNE).
+    # m == 8 lands exactly on the smallest normal (0x08 = e1 m0 = 2^-6).
+    sub = x * 512.0
+    sub_floor = mx.floor(sub)
+    frac = sub - sub_floor
+    sub_floor_u32 = sub_floor.astype(mx.uint32)
+    up = (frac > 0.5) | ((frac == 0.5) & ((sub_floor_u32 & 1) == 1))
+    sub_byte = sub_floor_u32 + up.astype(mx.uint32)
+
+    byte = mx.where(normal_valid, normal_byte, sub_byte)
+    return byte.astype(mx.uint8)
+
+
+def _transform_compressed_tensors_nvfp4_weights(
+    weights: Dict[str, mx.array],
+    quantization_config: Dict[str, Any],
+) -> Dict[str, mx.array]:
+    """Fold compressed-tensors NVFP4 weights into MLX-native ``nvfp4`` weights.
+
+    A ``nvfp4-pack-quantized`` checkpoint stores, per quantized Linear:
+
+    - ``<p>.weight_packed``       ``uint8``  ``[out, in // 2]``
+      (2x E2M1 per byte)
+    - ``<p>.weight_scale``        ``uint8``  ``[out, in // 16]``
+      (E4M3 per group of 16, loaded by ``mx.load`` as raw bytes -- the same
+      byte layout MLX uses for nvfp4 scales)
+    - ``<p>.weight_global_scale`` ``float32`` ``[1]`` (per-tensor; the real
+      weight is ``fp4 * weight_scale / weight_global_scale``)
+
+    MLX ``nvfp4`` ``QuantizedLinear`` expects ``<p>.weight`` (``uint32``) plus
+    ``<p>.scales`` (``uint8`` E4M3) and is single-level: the per-tensor global
+    scale is not representable (and is rejected on the Metal backend). Both
+    decodes are linear in the FP4 codes, so the global scale can be folded
+    directly into the per-group E4M3 scales:
+    ``scale_mlx = E4M3(weight_scale / global_scale)``. We keep the original
+    packed E2M1 codes bit-exact, avoiding the weight dequantize/re-quantize
+    round-trip entirely.
+    """
+    packed_suffix = ".weight_packed"
+
+    new_weights = {}
+    for key in list(weights.keys()):
+        if key.endswith(packed_suffix):
+            prefix = key[: -len(packed_suffix)]
+            packed = weights[key]
+            scale = weights[f"{prefix}.weight_scale"]
+            global_scale = weights[f"{prefix}.weight_global_scale"].astype(mx.float32)
+
+            # weight_packed is uint8 [out, in//2]; reinterpret as uint32
+            # [out, in//8] to match MLX's nvfp4 layout (bit-identical).
+            new_weights[f"{prefix}.weight"] = packed.view(mx.uint32)
+
+            # Fold the per-tensor global scale into the per-group E4M3 scales:
+            # decode E4M3 -> divide by global scale -> re-encode E4M3.
+            # The FP4 codes are untouched; only the much smaller scale tensor
+            # is re-rounded once.
+            decoded = _E4M3_DECODE_LUT[scale.astype(mx.uint32)]
+            new_weights[f"{prefix}.scales"] = _f32_to_e4m3(decoded / global_scale)
+        elif key.endswith(".weight_scale") or key.endswith(".weight_global_scale"):
+            # Consumed alongside their ``.weight_packed``.
+            continue
+        else:
+            new_weights[key] = weights[key]
+
+    return new_weights
+
+
+def _transform_compressed_tensors_int4_weights(
+    weights: Dict[str, mx.array],
+    quantization_config: Dict[str, Any],
+) -> Tuple[Dict[str, mx.array], Dict[str, Any]]:
+    """Remap compressed-tensors INT4 ``pack-quantized`` weights to MLX affine.
+
+    A symmetric int4 ``pack-quantized`` checkpoint stores, per quantized Linear:
+
+    - ``<p>.weight_packed`` ``int32`` ``[out, in // 8]``
+      (8x int4 per word, LSB-first)
+    - ``<p>.weight_scale``  (``bf16``/``float``)
+      ``[out, in // group_size]``
+    - ``<p>.weight_shape``  ``int64`` ``[2]`` (unused by MLX)
+
+    MLX affine ``QuantizedLinear`` uses the same int4 packing and dequantizes as
+    ``w * scale + bias``. Symmetric int4 stores values in ``[0, 15]``
+    representing ``[-8, 7]``, i.e. ``value = packed - 8``, so we set
+    ``bias = -8 * scale``. The packed ``int32`` is bit-identical to MLX's
+    ``uint32`` layout (reinterpreted via ``view``).
+    """
+    weights_cfg = (
+        quantization_config.get("config_groups", {})
+        .get("group_0", {})
+        .get("weights", {})
+    )
+    group_size = weights_cfg.get("group_size", 32)
+    bits = weights_cfg.get("num_bits", 4)
+    packed_suffix = ".weight_packed"
+
+    new_weights = {}
+    for key in list(weights.keys()):
+        if key.endswith(packed_suffix):
+            prefix = key[: -len(packed_suffix)]
+            scale = weights[f"{prefix}.weight_scale"]
+            new_weights[f"{prefix}.weight"] = weights[key].view(mx.uint32)
+            new_weights[f"{prefix}.scales"] = scale
+            new_weights[f"{prefix}.biases"] = -(2 ** (bits - 1)) * scale
+        elif key.endswith(".weight_scale") or key.endswith(".weight_shape"):
+            # Consumed alongside their ``.weight_packed`` (shape is unused).
+            continue
+        else:
+            new_weights[key] = weights[key]
+
+    return new_weights, {"group_size": group_size, "bits": bits, "mode": "affine"}
+
+
+def _transform_compressed_tensors_weights(
+    weights: Dict[str, mx.array],
+    quantization_config: Optional[Dict[str, Any]],
+) -> Tuple[Dict[str, mx.array], Optional[Dict[str, Any]]]:
+    """Transform compressed-tensors weights before model-specific sanitization.
+
+    This runs before MoE expert stacking so per-expert tensors have already been
+    renamed to MLX-native ``.weight`` / ``.scales`` / ``.biases`` keys.
+    """
+    if quantization_config is None:
+        return weights, None
+    if quantization_config.get("quant_method") != "compressed-tensors":
+        return weights, None
+    if not any(key.endswith(".weight_packed") for key in weights):
+        return weights, None
+
+    weights_cfg = (
+        quantization_config.get("config_groups", {})
+        .get("group_0", {})
+        .get("weights", {})
+    )
+    ct_format = quantization_config.get("format") or quantization_config.get(
+        "config_groups", {}
+    ).get("group_0", {}).get("format")
+    quant_type = weights_cfg.get("type")
+
+    if ct_format == "nvfp4-pack-quantized":
+        return _transform_compressed_tensors_nvfp4_weights(
+            weights, quantization_config
+        ), {"group_size": 16, "bits": 4, "mode": "nvfp4"}
+    if ct_format == "pack-quantized" and quant_type == "int":
+        return _transform_compressed_tensors_int4_weights(weights, quantization_config)
+
+    return weights, None
+
+
+def quantize_activations(model: nn.Module) -> nn.Module:
+
+    def _maybe_qq(m: nn.Module) -> nn.Module:
+        """Convert a QuantizedLinear layer to QQLinear if compatible."""
+        if isinstance(m, nn.QuantizedLinear):
+            if m.mode not in ACTIVATION_QUANTIZATION_MODES:
+                raise ValueError(
+                    f"Mode ({m.mode}) does not support activation quantization. "
+                    f"Supported modes: {', '.join(ACTIVATION_QUANTIZATION_MODES)}"
+                )
+            if m.get("bias", False):
+                raise ValueError(
+                    "Linear layer with bias does not support activation quantization"
+                )
+            # Get dimensions from quantized weight
+            out_dims, in_dims = m.weight.shape
+            in_dims *= 32 // m.bits
+            qq = nn.QQLinear(in_dims, out_dims, m.group_size, m.bits, m.mode)
+            qq.quantize()
+            return qq
+        return m
+
+    leaves = tree_map(_maybe_qq, model.leaf_modules(), is_leaf=nn.Module.is_module)
+    model.update_modules(leaves)
+
+    return model
 
 
 def skip_multimodal_module(path: str) -> bool:
@@ -747,15 +326,43 @@ def skip_multimodal_module(path: str) -> bool:
     Returns:
         bool: True if the module is multimodal and should skip quantization, False otherwise
     """
-    return (
-        "vision_model" in path
-        or "vision_tower" in path
-        or "vl_connector" in path
-        or "sam_model" in path
-        or "audio_model" in path
-        or "audio_tower" in path
-        or "code_predictor" in path
+    multimodal_modules = (
+        "vision_model",
+        "vision_tower",
+        "vl_connector",
+        "sam_model",
+        "audio_model",
+        "audio_tower",
+        "code_predictor",
+        "img_projector",
+        "multi_modal_projector",
     )
+    return any(module in path for module in multimodal_modules)
+
+
+def _has_quantized_weights(path: str, weights: Optional[Dict[str, mx.array]]) -> bool:
+    return weights is not None and f"{path}.scales" in weights
+
+
+def get_class_predicate(skip_vision=False, weights=None, quantization_config=None):
+    def predicate(p, m):
+        if (
+            skip_multimodal_module(p)
+            and skip_vision
+            and not _has_quantized_weights(p, weights)
+        ):
+            return False
+        if quantization_config is not None and p in quantization_config:
+            return quantization_config[p]
+        if not hasattr(m, "to_quantized"):
+            return False
+        if hasattr(m, "weight") and m.weight.size % 64 != 0:
+            return False
+        if weights is not None:
+            return f"{p}.scales" in weights
+        return True
+
+    return predicate
 
 
 def get_model_and_args(config: dict):
@@ -768,22 +375,54 @@ def get_model_and_args(config: dict):
     Returns:
         A tuple containing the Model class and the ModelArgs class.
     """
-    model_type = config["model_type"].lower()
+    raw_model_type = config.get("model_type") or config.get("speculators_model_type")
+    if raw_model_type is None:
+        raise KeyError("model_type")
+    model_type = raw_model_type.lower()
 
     model_type = MODEL_REMAPPING.get(model_type, model_type)
 
-    try:
-        arch = importlib.import_module(f"mlx_vlm.models.{model_type}")
-    except ImportError:
-        msg = f"Model type {model_type} not supported."
-        logging.error(msg)
-        raise ValueError(msg)
+    is_dflash = config.get("dflash_config", None) is not None
+    if is_dflash:
+        model_type += "_dflash"
 
-    return arch, model_type
+    last_err: Optional[ImportError] = None
+    for pkg in ("mlx_vlm.models", "mlx_vlm.speculative.drafters"):
+        try:
+            arch = importlib.import_module(f"{pkg}.{model_type}")
+            return arch, model_type
+        except ImportError as e:
+            if model_type not in str(e):
+                raise
+            last_err = e
+            continue
+
+    if _is_text_only_config(config):
+        arch = importlib.import_module("mlx_vlm.models.text_only")
+        return arch, "text_only"
+
+    msg = f"Model type {model_type} not supported. Error: {last_err}"
+    logging.error(msg)
+    raise ValueError(msg)
+
+
+def _has_config(config: dict, key: str) -> bool:
+    value = config.get(key)
+    return value is not None and value != {}
+
+
+def _is_text_only_config(config: dict) -> bool:
+    return not any(
+        _has_config(config, key)
+        for key in ("vision_config", "audio_config", "dflash_config")
+    )
 
 
 def get_model_path(
-    path_or_hf_repo: str, revision: Optional[str] = None, force_download: bool = False
+    path_or_hf_repo: str,
+    revision: Optional[str] = None,
+    force_download: bool = False,
+    allow_patterns: Optional[List[str]] = None,
 ) -> Path:
     """
     Ensures the model is available locally. If the path does not exist locally,
@@ -802,7 +441,8 @@ def get_model_path(
             snapshot_download(
                 repo_id=path_or_hf_repo,
                 revision=revision,
-                allow_patterns=[
+                allow_patterns=allow_patterns
+                or [
                     "*.json",
                     "*.safetensors",
                     "*.py",
@@ -828,6 +468,9 @@ def load_model(model_path: Path, lazy: bool = False, **kwargs) -> nn.Module:
             when needed. Default: ``False``
         revision (str, optional): A revision id which can be a branch name,
             a tag, or a commit hash. Default: ``None``.
+        quantize_activations (bool, optional): If True, convert QuantizedLinear layers
+            to QQLinear layers for activation quantization. Only supported for models
+            quantized with 'nvfp4' or 'mxfp8' modes. Default: ``False``.
 
     Returns:
         nn.Module: The loaded and initialized model.
@@ -836,8 +479,8 @@ def load_model(model_path: Path, lazy: bool = False, **kwargs) -> nn.Module:
         FileNotFoundError: If the weight files (.safetensors) are not found.
         ValueError: If the model class or args class are not found or cannot be instantiated.
     """
+    strict = kwargs.pop("strict", True)
     config = load_config(model_path, **kwargs)
-    quantization = config.get("quantization", None)
 
     # Find all .safetensors files in the model_path, excluding consolidated model weights
     weight_files = [
@@ -854,7 +497,7 @@ Create safetensors using the following code:
 ```
 from transformers import AutoModelForCausalLM, AutoProcessor
 
-model_id= "<huggingface_model_id>"
+model_id = "<huggingface_model_id>"
 model = AutoModelForCausalLM.from_pretrained(model_id)
 processor = AutoProcessor.from_pretrained(model_id)
 
@@ -870,9 +513,7 @@ python -m mlx_vlm.convert --hf-path <local_dir> --mlx-path <mlx_dir>
 
     weights = {}
     for wf in weight_files:
-        weights.update(mx.load(wf))
-
-    import safetensors
+        weights.update(_load_safetensors(wf))
 
     with safetensors.safe_open(weight_files[0], framework="np") as f:
         is_mlx_format = f.metadata() and f.metadata().get("format") == "mlx"
@@ -880,16 +521,34 @@ python -m mlx_vlm.convert --hf-path <local_dir> --mlx-path <mlx_dir>
     model_class, _ = get_model_and_args(config=config)
 
     # Initialize text and vision configs if not present
-    config.setdefault("text_config", {})
+    config.setdefault("text_config", config.pop("llm_config", {}))
     config.setdefault("vision_config", {})
     config.setdefault("audio_config", {})
+
+    has_quantization = "quantization" in config
 
     # Initialize model config and update it with module configs
     model_config = model_class.ModelConfig.from_dict(config)
     modules = ["text", "vision", "perceiver", "projector", "audio"]
     model_config = update_module_configs(model_config, model_class, config, modules)
+    model_config = apply_generation_config_defaults(model_config, config)
 
     model = model_class.Model(model_config)
+
+    quantization_config = config.get("quantization_config", None)
+    if quantization_config is None:
+        quantization_config = config.get("text_config", {}).get(
+            "quantization_config", None
+        )
+        if quantization_config is not None:
+            config["quantization_config"] = quantization_config
+
+    weights, transformed_quantization = _transform_compressed_tensors_weights(
+        weights, quantization_config
+    )
+    if transformed_quantization is not None:
+        config["quantization"] = transformed_quantization
+        config["quantization_config"] = transformed_quantization
 
     if not is_mlx_format:
         # Sanitize weights
@@ -903,25 +562,72 @@ python -m mlx_vlm.convert --hf-path <local_dir> --mlx-path <mlx_dir>
             weights = sanitize_weights(model.code2wav, weights)
             weights = sanitize_weights(model.talker, weights)
         else:
-            weights = sanitize_weights(
-                model_class.VisionModel, weights, model_config.vision_config
-            )
-            weights = sanitize_weights(
-                model_class.LanguageModel, weights, model_config.text_config
-            )
+            if hasattr(model_class, "VisionModel"):
+                weights = sanitize_weights(
+                    model_class.VisionModel, weights, model_config.vision_config
+                )
+            if hasattr(model_class, "LanguageModel"):
+                weights = sanitize_weights(
+                    model_class.LanguageModel, weights, model_config.text_config
+                )
             if hasattr(model_class, "AudioModel"):
                 weights = sanitize_weights(
                     model_class.AudioModel, weights, model_config.audio_config
                 )
 
+    if not has_quantization:
+        quantization_config = config.get("quantization_config", None)
+        if quantization_config is None:
+            text_config = config.get("text_config", {})
+            quantization_config = text_config.get("quantization_config", None)
+            if quantization_config is not None:
+                config["quantization_config"] = quantization_config
+
+        if quantization_config is not None:
+            quant_method = quantization_config.get("quant_method")
+            quantization = None
+            if quant_method == "compressed-tensors":
+                quantization = {"group_size": 32, "bits": 4, "mode": "affine"}
+            elif quant_method == "mxfp4":
+                quantization = {"group_size": 32, "bits": 4, "mode": "mxfp4"}
+            elif quant_method == "fp8" and config.get("model_type") == "deepseek_v4":
+                from .models.deepseek_v4.language import make_quantization_config
+
+                quantization = make_quantization_config(model)
+            elif quant_method in ("awq", "gptq", "bitnet"):
+                logging.warning(
+                    "Quantization method %s is not supported in mlx_vlm.load_model()",
+                    quant_method,
+                )
+
+            if quantization is not None:
+                config["quantization"] = quantization
+                config["quantization_config"] = quantization
+
+    if has_quantization:
+        for quantization_key in ("quantization", "quantization_config"):
+            quantization_value = getattr(model_config, quantization_key, None)
+            if quantization_value is not None:
+                config[quantization_key] = quantization_value
+
     if (quantization := config.get("quantization", None)) is not None:
         # Handle legacy models which may or may not have vision quantized
         # TODO: Re-upload the models with the new quantization config and remove this
         skip_vision = config.get("vision_config", {}).get("skip_vision", False)
+        quantized_model = (
+            model.language_model._model
+            if getattr(model, "_is_text_model", False)
+            else model
+        )
 
         def get_class_predicate(p, m):
-            # Always skip vision and audio models
-            if skip_multimodal_module(p) and skip_vision:
+            # Skip legacy multimodal layers unless the checkpoint has quantized
+            # tensors for this exact module.
+            if (
+                skip_multimodal_module(p)
+                and skip_vision
+                and not _has_quantized_weights(p, weights)
+            ):
                 return False
             # Handle custom per layer quantizations
             if p in config["quantization"]:
@@ -935,19 +641,73 @@ python -m mlx_vlm.convert --hf-path <local_dir> --mlx-path <mlx_dir>
             return f"{p}.scales" in weights
 
         nn.quantize(
-            model,
+            quantized_model,
             group_size=quantization["group_size"],
             bits=quantization["bits"],
             mode=quantization.get("mode", "affine"),
             class_predicate=get_class_predicate,
         )
 
-    model.load_weights(list(weights.items()))
+    if kwargs.get("quantize_activations", False):
+        if quantization is None:
+            raise ValueError(
+                "Activation quantization requires the model to be quantized first. "
+                "Please use a quantized model with mode 'nvfp4' or 'mxfp8'."
+            )
+        model = quantize_activations(model)
+
+    model.load_weights(list(weights.items()), strict=strict)
+
     if not lazy:
         mx.eval(model.parameters())
 
+    model.model_path = model_path
     model.eval()
     return model
+
+
+def _load_safetensors(path: str) -> dict:
+    try:
+        return mx.load(path)
+    except RuntimeError as e:
+        if not any(dtype in str(e) for dtype in SAFETENSORS_DTYPE_FALLBACKS):
+            raise
+        load_error = e
+
+    with open(path, "r+b") as f:
+        header_len = struct.unpack("<Q", f.read(8))[0]
+        original_header = f.read(header_len)
+        header = json.loads(original_header)
+        changed = False
+
+        for tensor_info in header.values():
+            if not isinstance(tensor_info, dict):
+                continue
+            dtype = tensor_info.get("dtype")
+            if dtype in SAFETENSORS_DTYPE_FALLBACKS:
+                tensor_info["dtype"] = SAFETENSORS_DTYPE_FALLBACKS[dtype]
+                changed = True
+
+        if not changed:
+            raise load_error
+
+        patched_header = json.dumps(header, separators=(",", ":")).encode("utf-8")
+        if len(patched_header) > header_len:
+            raise RuntimeError(
+                f"Cannot reinterpret unsupported safetensors dtype in {path}: "
+                "patched header is larger than the original header."
+            )
+
+        try:
+            f.seek(8)
+            f.write(patched_header)
+            f.write(b" " * (header_len - len(patched_header)))
+            f.flush()
+            return mx.load(path)
+        finally:
+            f.seek(8)
+            f.write(original_header)
+            f.flush()
 
 
 def sanitize_weights(model_obj, weights, config=None):
@@ -973,7 +733,7 @@ def update_module_configs(model_config, model_class, config, modules):
     """
     for config_name in modules:
         config_attr = f"{config_name}_config"
-        if hasattr(model_config, config_attr):
+        if hasattr(model_config, config_attr) and config.get(config_attr) is not None:
             config_class = getattr(model_class, f"{config_name.title()}Config")
             setattr(
                 model_config, config_attr, config_class.from_dict(config[config_attr])
@@ -986,13 +746,14 @@ def load(
     adapter_path: Optional[str] = None,
     lazy: bool = False,
     revision: Optional[str] = None,
+    strict: bool = True,
     **kwargs,
-) -> Tuple[nn.Module, Union[PreTrainedTokenizer, PreTrainedTokenizerFast]]:
+) -> Tuple[nn.Module, ProcessorMixin]:
     """
     Load the model and tokenizer from a given path or a huggingface repository.
 
     Args:
-        path_or_hf_repo (Path): The path or the huggingface repository to load the model from.
+        path_or_hf_repo (str): The path or the huggingface repository to load the model from.
         tokenizer_config (dict, optional): Configuration parameters specifically for the tokenizer.
             Defaults to an empty dictionary.
         adapter_path (str, optional): Path to the LoRA adapters. If provided, applies LoRA layers
@@ -1002,6 +763,12 @@ def load(
             when needed. Default: ``False``
         revision (str, optional): A revision id which can be a branch name,
             a tag, or a commit hash. Default: ``None``.
+        strict (bool): Whether or not to raise an exception if weights don't
+            match. Default: ``True``.
+        quantize_activations (bool, optional): If True, convert QuantizedLinear layers
+            to QQLinear layers for activation quantization. Only supported for models
+            quantized with 'nvfp4' or 'mxfp8' modes. Default: ``False``.
+
     Returns:
         Tuple[nn.Module, TokenizerWrapper]: A tuple containing the loaded model and tokenizer.
 
@@ -1013,7 +780,7 @@ def load(
     model_path = get_model_path(
         path_or_hf_repo, force_download=force_download, revision=revision
     )
-    model = load_model(model_path, lazy, **kwargs)
+    model = load_model(model_path, lazy, strict=strict, **kwargs)
     if adapter_path is not None:
         model = apply_lora_layers(model, adapter_path)
         model.eval()
@@ -1027,6 +794,59 @@ def load(
 
     if image_processor is not None:
         processor.image_processor = image_processor
+
+    return model, processor
+
+
+def sharded_load(
+    repo,
+    tensor_group: Optional[mx.distributed.Group] = None,
+    pipeline_group: Optional[mx.distributed.Group] = None,
+):
+    # Get model path with everything but weight safetensors
+    model_path = get_model_path(repo)
+
+    # Lazy load model to figure out what type of sharding we can do and which
+    # weights we need to download.
+    model = load_model(model_path, lazy=True, strict=False)
+    config = model.config.to_dict()
+
+    has_tensor_parallel = hasattr(model, "shard")
+
+    if tensor_group is not None and not has_tensor_parallel:
+        raise ValueError(
+            "The model does not support tensor parallelism but a tensor_group was provided"
+        )
+
+    if tensor_group is None and pipeline_group is None:
+        if has_tensor_parallel:
+            tensor_group = mx.distributed.init()
+
+    processor = load_processor(
+        model_path, True, eos_token_ids=config.get("eos_token_id", None)
+    )
+
+    image_processor = load_image_processor(model_path)
+    if image_processor is not None:
+        processor.image_processor = image_processor
+
+    if tensor_group is not None:
+        model.shard(tensor_group)
+
+    if pipeline_group is not None:
+        lm = model.language_model
+        # The underlying model (e.g. DeepseekV3Model) has PipelineMixin
+        inner = lm.model if hasattr(lm, "model") else lm
+        if not hasattr(inner, "pipeline"):
+            raise ValueError("The model does not support pipeline parallelism")
+        inner.pipeline(pipeline_group)
+
+    print("Materializing")
+    mx.eval(model.language_model.parameters())
+    model.eval()
+
+    # Synchronize processes to avoid timeout
+    mx.eval(mx.distributed.all_sum(mx.array(1.0), stream=mx.cpu))
 
     return model, processor
 
@@ -1045,7 +865,11 @@ def load_config(model_path: Union[str, Path], **kwargs) -> dict:
         FileNotFoundError: If config.json is not found at the path
     """
     if isinstance(model_path, str):
-        model_path = get_model_path(model_path)
+        model_path = get_model_path(
+            model_path,
+            revision=kwargs.get("revision"),
+            force_download=kwargs.get("force_download", False),
+        )
 
     try:
         with open(model_path / "config.json", encoding="utf-8") as f:
@@ -1053,15 +877,11 @@ def load_config(model_path: Union[str, Path], **kwargs) -> dict:
 
         generation_config_file = model_path / "generation_config.json"
         if generation_config_file.exists():
-            generation_config = {}
             try:
-                with open(generation_config_file, "r") as f:
-                    generation_config = json.load(f)
+                with open(generation_config_file, encoding="utf-8") as f:
+                    _merge_generation_config(config, json.load(f))
             except json.JSONDecodeError:
                 pass
-
-            if eos_token_id := generation_config.get("eos_token_id", False):
-                config["eos_token_id"] = eos_token_id
 
         return config
 
@@ -1071,14 +891,21 @@ def load_config(model_path: Union[str, Path], **kwargs) -> dict:
 
 def load_image_processor(model_path: Union[str, Path], **kwargs) -> BaseImageProcessor:
     if isinstance(model_path, str):
-        model_path = get_model_path(model_path)
+        model_path = get_model_path(
+            model_path,
+            revision=kwargs.get("revision"),
+            force_download=kwargs.get("force_download", False),
+        )
 
     if not kwargs:
         config = load_config(model_path, trust_remote_code=True)
     else:
         config = load_config(model_path, **kwargs)
 
-    model_class, _ = get_model_and_args(config)
+    try:
+        model_class, _ = get_model_and_args(config)
+    except ValueError:
+        return None
     image_processor = None
 
     if hasattr(model_class, "ImageProcessor"):
@@ -1094,9 +921,9 @@ def load_image_processor(model_path: Union[str, Path], **kwargs) -> BaseImagePro
 
 def load_processor(
     model_path, add_detokenizer=True, eos_token_ids=None, **kwargs
-) -> Union[PreTrainedTokenizer, PreTrainedTokenizerFast]:
+) -> ProcessorMixin:
 
-    processor = AutoProcessor.from_pretrained(model_path, use_fast=True, **kwargs)
+    processor = AutoProcessor.from_pretrained(model_path, **kwargs)
     if add_detokenizer:
         detokenizer_class = load_tokenizer(model_path, return_tokenizer=False)
 
@@ -1110,7 +937,9 @@ def load_processor(
 
         # Determine the EOS token IDs, prioritizing the function argument
         final_eos_token_ids = (
-            eos_token_ids if eos_token_ids is not None else tokenizer_obj.eos_token_ids
+            eos_token_ids
+            or getattr(tokenizer_obj, "eos_token_ids", None)
+            or getattr(tokenizer_obj, "eos_token_id", None)
         )
 
         # Create and assign the StoppingCriteria
@@ -1125,7 +954,7 @@ def load_processor(
 
 def fetch_from_hub(
     model_path: Path, lazy: bool = False, **kwargs
-) -> Tuple[nn.Module, dict, PreTrainedTokenizer]:
+) -> Tuple[nn.Module, dict, ProcessorMixin]:
     model = load_model(model_path, lazy, **kwargs)
     config = load_config(model_path, **kwargs)
     processor = load_processor(
@@ -1161,28 +990,66 @@ def make_shards(weights: dict, max_file_size_gb: int = MAX_FILE_SIZE_GB) -> list
     return shards
 
 
-def upload_to_hub(path: str, upload_repo: str, hf_path: str):
+def create_model_card(
+    path: Union[str, Path], hf_path: Optional[Union[str, Path]] = None
+):
+    """
+    Create model card for a converted MLX model.
+
+    Args:
+        path (Union[str, Path]): Local path to the converted model.
+        hf_path (Optional[Union[str, Path]]): Original Hugging Face repo id or local path used for conversion.
+    """
+    from huggingface_hub import ModelCard, ModelCardData
+
+    if hf_path is None:
+        card = ModelCard.from_template(ModelCardData(language="en"))
+    else:
+        card = ModelCard.load(hf_path)
+    card.data.library_name = "mlx"
+    if card.data.pipeline_tag is None:
+        card.data.pipeline_tag = "image-text-to-text"
+    if card.data.tags is None:
+        card.data.tags = ["mlx"]
+    elif "mlx" not in card.data.tags:
+        card.data.tags += ["mlx"]
+    if hf_path is not None:
+        card.data.base_model = str(hf_path)
+    card.text = ""
+    card.save(Path(path) / "README.md")
+
+
+def upload_to_hub(path: str, upload_repo: str):
     """
     Uploads the model to Hugging Face hub.
 
     Args:
         path (str): Local path to the model.
         upload_repo (str): Name of the HF repo to upload to.
-        hf_path (str): Path to the original Hugging Face model.
     """
-    import os
-
     from huggingface_hub import HfApi, ModelCard, logging
 
     from . import __version__
 
-    card = ModelCard.load(hf_path)
-    card.data.tags = ["mlx"] if card.data.tags is None else card.data.tags + ["mlx"]
+    logging.set_verbosity_info()
+    card_path = Path(path) / "README.md"
+    card = ModelCard.load(card_path)
+
+    hf_path = card.data.base_model
+
+    if hf_path is not None:
+        provenance = f"""
+        This model was converted to MLX format from [`{hf_path}`](https://huggingface.co/{hf_path})
+        using mlx-vlm version **{__version__}**.
+        Refer to the [original model card](https://huggingface.co/{hf_path}) for more details on the model.
+        """
+    else:
+        provenance = ""
+
     card.text = dedent(
         f"""
         # {upload_repo}
-        This model was converted to MLX format from [`{hf_path}`]() using mlx-vlm version **{__version__}**.
-        Refer to the [original model card](https://huggingface.co/{hf_path}) for more details on the model.
+        {provenance}
         ## Use with mlx
 
         ```bash
@@ -1194,9 +1061,7 @@ def upload_to_hub(path: str, upload_repo: str, hf_path: str):
         ```
         """
     )
-    card.save(os.path.join(path, "README.md"))
-
-    logging.set_verbosity_info()
+    card.save(card_path)
 
     api = HfApi()
     api.create_repo(repo_id=upload_repo, exist_ok=True)
@@ -1243,7 +1108,6 @@ def save_weights(
         save_path = Path(save_path)
 
     weights = dict(tree_flatten(model.parameters()))
-    del model
 
     save_path.mkdir(parents=True, exist_ok=True)
 
@@ -1261,8 +1125,10 @@ def save_weights(
     # Write the weights and make sure no references are kept other than the
     # necessary ones
     if donate_weights:
-        weights.clear()
-        del weights
+        model.update(tree_map(lambda _: mx.array([]), model.parameters()))
+
+    weights.clear()
+    del weights
 
     for i in range(len(shards)):
         shard = shards[i]
@@ -1312,83 +1178,39 @@ def save_config(
         json.dump(config, fid, indent=4)
 
 
-# PIL Image Cache (for skipping disk/network I/O on repeated requests)
-_pil_image_cache: Dict[str, Image.Image] = {}
-_pil_image_cache_max_size = 20  # Keep 20 most recent images
-_pil_cache_hits: int = 0
-_pil_cache_misses: int = 0
-
-
 def load_image(image_source: Union[str, Path, BytesIO], timeout: int = 10):
     """
-    Helper function to load an image from either a URL or file.
-    Caches PIL images to skip disk/network I/O on repeated requests.
+    Helper function to load an image from either a URL, file path, data URI,
+    or BytesIO object.
     """
-    global _pil_cache_hits, _pil_cache_misses
+    import base64
 
-    # Check PIL image cache for string sources
-    cache_key = None
-    if isinstance(image_source, str) and PIXEL_VALUES_CACHE_ENABLED:
-        cache_key = _hash_image_source(image_source)
-        if cache_key in _pil_image_cache:
-            if PIXEL_VALUES_CACHE_DEBUG:
-                print(f"[PIL CACHE] HIT: {cache_key[:8]}...")
-            _pil_cache_hits += 1
-            # Return a copy to avoid mutations
-            return _pil_image_cache[cache_key].copy()
-
-    if (
-        isinstance(image_source, BytesIO)
-        or (isinstance(image_source, str) and image_source.startswith("data:image/"))
-        or Path(image_source).is_file()
-    ):
-        # for base64 encoded images
-        try:
-            if image_source.startswith("data:image/"):
-                import base64
-
-                if "," not in image_source:
-                    raise ValueError(
-                        "Invalid data URI format - missing comma separator"
-                    )
-
-                _, data = image_source.split(",", 1)
-                image_source = BytesIO(base64.b64decode(data))
-
-            image = Image.open(image_source)
-        except IOError as e:
+    original_source = image_source
+    try:
+        if not isinstance(image_source, (str, Path, BytesIO)):
             raise ValueError(
-                f"Failed to load image from {image_source} with error: {e}"
-            ) from e
-    elif image_source.startswith(("http://", "https://")):
-        try:
-            response = requests.get(image_source, stream=True, timeout=timeout)
-            response.raise_for_status()
-            image = Image.open(response.raw)
-        except Exception as e:
-            raise ValueError(
-                f"Failed to load image from URL: {image_source} with error {e}"
-            ) from e
-    else:
-        raise ValueError(
-            f"The image {image_source} must be a valid URL or existing file."
-        )
+                f"Unsupported image source type: {type(image_source).__name__}"
+            )
+        if isinstance(image_source, str) and image_source.startswith("data:image/"):
+            if "," not in image_source:
+                raise ValueError("Invalid data URI format - missing comma separator")
+            _, data = image_source.split(",", 1)
+            image_source = BytesIO(base64.b64decode(data))
+        if isinstance(image_source, str) and image_source.startswith(
+            ("http://", "https://")
+        ):
+            with requests.get(image_source, stream=True, timeout=timeout) as response:
+                response.raise_for_status()
+                image_source = BytesIO(response.content)
+
+        image = Image.open(image_source)
+    except ValueError:
+        raise
+    except Exception as e:
+        raise ValueError(f"Failed to load image from {original_source}: {e}") from e
 
     image = ImageOps.exif_transpose(image)
-    image = image.convert("RGB")
-
-    # Cache PIL image for future requests
-    if cache_key is not None and PIXEL_VALUES_CACHE_ENABLED:
-        _pil_cache_misses += 1  # Track miss (we loaded fresh)
-        # LRU eviction
-        while len(_pil_image_cache) >= _pil_image_cache_max_size:
-            oldest_key = next(iter(_pil_image_cache))
-            del _pil_image_cache[oldest_key]
-        _pil_image_cache[cache_key] = image.copy()
-        if PIXEL_VALUES_CACHE_DEBUG:
-            print(f"[PIL CACHE] STORE: {cache_key[:8]}... (size: {image.size})")
-
-    return image
+    return image.convert("RGB")
 
 
 def resize_image(img, max_size):
@@ -1401,177 +1223,261 @@ def resize_image(img, max_size):
 def process_image(img, resize_shape, image_processor):
     if isinstance(img, str):
         img = load_image(img)
+    if hasattr(img, "mode") and img.mode != "RGB":
+        img = img.convert("RGB")
     if resize_shape is not None and not isinstance(image_processor, BaseImageProcessor):
         img = resize_image(img, resize_shape)
     return img
 
 
-def _load_single_image(args):
+def read_audio(file) -> tuple:
+    """Read an audio file using miniaudio (or ffmpeg for m4a/aac/ogg/opus).
+
+    Returns (samples_float32, sample_rate) where samples is always 2D (samples, channels).
     """
-    Helper function for parallel image loading.
-    Returns (index, pil_image, original_size) tuple.
-    """
-    idx, img, resize_shape, image_processor = args
-    try:
-        if isinstance(img, str):
-            pil_img = process_image(img, resize_shape, image_processor)
-        elif isinstance(img, Image.Image):
-            pil_img = img
+    import io as _io
+
+    if isinstance(file, bytes):
+        file = _io.BytesIO(file)
+
+    # Check if ffmpeg is needed for certain formats
+    use_ffmpeg = False
+    if isinstance(file, (str, Path)):
+        ext = Path(file).suffix.lstrip(".").lower()
+        if ext in ("m4a", "aac", "ogg", "opus"):
+            use_ffmpeg = True
+    elif isinstance(file, _io.BytesIO):
+        pos = file.tell()
+        header = file.read(12)
+        file.seek(pos)
+        if header[4:8] == b"ftyp" or header[:4] == b"OggS":
+            use_ffmpeg = True
+
+    if use_ffmpeg:
+        import json as _json
+        import shutil
+        import subprocess
+
+        ffmpeg_path = shutil.which("ffmpeg")
+        ffprobe_path = shutil.which("ffprobe")
+        if ffmpeg_path is None:
+            raise RuntimeError(
+                "ffmpeg not found. Install it: brew install ffmpeg (macOS) "
+                "or sudo apt install ffmpeg (Linux)"
+            )
+
+        if isinstance(file, _io.BytesIO):
+            file.seek(0)
+            input_data = file.read()
         else:
-            pil_img = img
+            input_data = None
 
-        # Get original size
-        if hasattr(pil_img, "height"):
-            original_size = (pil_img.height, pil_img.width)
+        # Get info via ffprobe
+        if ffprobe_path and input_data is not None:
+            probe = subprocess.run(
+                [
+                    ffprobe_path,
+                    "-v",
+                    "quiet",
+                    "-print_format",
+                    "json",
+                    "-show_streams",
+                    "-select_streams",
+                    "a:0",
+                    "-i",
+                    "pipe:0",
+                ],
+                input=input_data,
+                capture_output=True,
+            )
+        elif ffprobe_path:
+            probe = subprocess.run(
+                [
+                    ffprobe_path,
+                    "-v",
+                    "quiet",
+                    "-print_format",
+                    "json",
+                    "-show_streams",
+                    "-select_streams",
+                    "a:0",
+                    str(file),
+                ],
+                capture_output=True,
+            )
         else:
-            original_size = (0, 0)
+            probe = None
 
-        return (idx, pil_img, original_size, None)
-    except Exception as e:
-        return (idx, None, (0, 0), str(e))
+        sample_rate, nchannels = 44100, 1
+        if probe and probe.returncode == 0:
+            info = _json.loads(probe.stdout)
+            if info.get("streams"):
+                stream = info["streams"][0]
+                sample_rate = int(stream.get("sample_rate", 44100))
+                nchannels = int(stream.get("channels", 1))
 
+        # Decode via ffmpeg to raw PCM s16le
+        cmd = [ffmpeg_path, "-v", "quiet"]
+        if input_data is not None:
+            cmd += ["-i", "pipe:0"]
+        else:
+            cmd += ["-i", str(file)]
+        cmd += ["-f", "s16le", "-acodec", "pcm_s16le", "-ac", str(nchannels), "pipe:1"]
 
-def load_images_parallel(
-    images: List[Any],
-    image_processor: Any = None,
-    resize_shape: Optional[Tuple[int, int]] = None,
-    max_workers: Optional[int] = None,
-) -> Tuple[List[Any], List[Tuple[int, int]]]:
-    """
-    Load and preprocess multiple images in parallel using ThreadPoolExecutor.
+        result = subprocess.run(cmd, input=input_data, capture_output=True)
+        if result.returncode != 0:
+            raise RuntimeError(f"ffmpeg decoding failed: {result.stderr.decode()}")
 
-    This provides significant TTFT (Time To First Token) improvement for:
-    - Multiple images in a batch
-    - Images loaded from URLs (I/O bound)
-    - Large images requiring preprocessing (CPU bound)
-
-    Args:
-        images: List of image sources (paths, URLs, PIL Images, or base64 strings)
-        image_processor: Optional image processor for preprocessing
-        resize_shape: Optional resize dimensions
-        max_workers: Number of worker threads. None = auto, 0 = sequential (no parallelism)
-
-    Returns:
-        Tuple of (processed_images, original_sizes)
-
-    Example:
-        >>> from mlx_vlm import utils
-        >>> utils.PARALLEL_IMAGE_WORKERS = 4  # Use 4 threads
-        >>> images, sizes = utils.load_images_parallel(["img1.jpg", "img2.jpg"])
-    """
-    if not images:
-        return [], []
-
-    # Determine worker count
-    if max_workers is None:
-        max_workers = PARALLEL_IMAGE_WORKERS
-
-    # If parallelism is disabled or only one image, use sequential loading
-    if max_workers == 0 or len(images) == 1:
-        processed_images = []
-        image_sizes_original = []
-        for img in images:
-            if isinstance(img, str):
-                pil_img = process_image(img, resize_shape, image_processor)
-            elif isinstance(img, Image.Image):
-                pil_img = img
-            else:
-                pil_img = img
-            processed_images.append(pil_img)
-            if hasattr(pil_img, "height"):
-                image_sizes_original.append((pil_img.height, pil_img.width))
-            else:
-                image_sizes_original.append((0, 0))
-        return processed_images, image_sizes_original
-
-    # Prepare arguments for parallel execution
-    args_list = [
-        (idx, img, resize_shape, image_processor)
-        for idx, img in enumerate(images)
-    ]
-
-    # Execute in parallel
-    processed_images = [None] * len(images)
-    image_sizes_original = [(0, 0)] * len(images)
-    errors = []
-
-    with ThreadPoolExecutor(max_workers=max_workers) as executor:
-        futures = {executor.submit(_load_single_image, args): args[0] for args in args_list}
-
-        for future in as_completed(futures):
-            idx, pil_img, original_size, error = future.result()
-            if error:
-                errors.append(f"Image {idx}: {error}")
-            else:
-                processed_images[idx] = pil_img
-                image_sizes_original[idx] = original_size
-
-    # Raise if any errors occurred
-    if errors:
-        raise ValueError(f"Failed to load images: {'; '.join(errors)}")
-
-    return processed_images, image_sizes_original
-
-
-def resample_audio(audio: np.ndarray, orig_sr: int, target_sr: int) -> np.ndarray:
-    """Resample audio using linear interpolation."""
-    if orig_sr == target_sr:
-        return audio
-
-    # Calculate the resampling ratio
-    ratio = target_sr / orig_sr
-
-    # Handle different audio shapes
-    if audio.ndim == 1:
-        # Mono audio - simple case
-        new_length = int(len(audio) * ratio)
-        old_indices = np.arange(len(audio))
-        new_indices = np.linspace(0, len(audio) - 1, new_length)
-        resampled = np.interp(new_indices, old_indices, audio)
-
-    elif audio.ndim == 2:
-        # Multi-channel audio - transpose to (samples, channels) if needed
-        if audio.shape[0] < audio.shape[1]:
-            audio = audio.T
-
-        # Resample each channel
-        n_samples, n_channels = audio.shape
-        new_length = int(n_samples * ratio)
-        old_indices = np.arange(n_samples)
-        new_indices = np.linspace(0, n_samples - 1, new_length)
-
-        resampled = np.zeros((new_length, n_channels))
-        for i in range(n_channels):
-            resampled[:, i] = np.interp(new_indices, old_indices, audio[:, i])
+        samples = np.frombuffer(result.stdout, dtype=np.int16)
     else:
-        raise ValueError(f"Audio array has unsupported shape: {audio.shape}")
+        import miniaudio
 
-    return resampled
+        if isinstance(file, (str, Path)):
+            info = miniaudio.get_file_info(str(file))
+            decoded = miniaudio.decode_file(
+                str(file),
+                nchannels=info.nchannels,
+                sample_rate=info.sample_rate,
+            )
+        elif isinstance(file, _io.BytesIO):
+            file.seek(0)
+            data = file.read()
+            # Detect format from magic bytes
+            if data[:4] == b"RIFF":
+                info = miniaudio.wav_get_info(data)
+            elif data[:3] == b"ID3" or data[:2] in (b"\xff\xfb", b"\xff\xfa"):
+                info = miniaudio.mp3_get_info(data)
+            elif data[:4] == b"fLaC":
+                info = miniaudio.flac_get_info(data)
+            else:
+                info = miniaudio.vorbis_get_info(data)
+            decoded = miniaudio.decode(
+                data,
+                nchannels=info.nchannels,
+                sample_rate=info.sample_rate,
+            )
+        else:
+            raise TypeError(f"Unsupported file type: {type(file)}")
+
+        sample_rate = decoded.sample_rate
+        nchannels = decoded.nchannels
+        samples = np.array(decoded.samples, dtype=np.int16)
+
+    # Reshape multi-channel and convert to float32
+    if nchannels > 1:
+        samples = samples.reshape(-1, nchannels)
+    audio = samples.astype(np.float32) / 32768.0
+
+    # Ensure always 2D
+    if audio.ndim == 1:
+        audio = audio[:, np.newaxis]
+
+    return audio, sample_rate
 
 
 def load_audio(
-    file: str,
+    file,
     sr: int,
     timeout: int = 10,
 ):
     """
-    Helper function to load audio from either a URL or file.
+    Helper function to load audio from either a URL, file path, or numpy array.
     """
-    if file.startswith(("http://", "https://")):
+    if isinstance(file, np.ndarray):
+        audio = file.astype(np.float32, copy=False)
+        return audio.mean(axis=1) if audio.ndim > 1 else audio
+
+    from mlx_audio.audio_io import read as read_audio
+    from mlx_audio.utils import resample_audio
+
+    if isinstance(file, Path):
+        file = str(file)
+    if isinstance(file, str) and file.startswith(("http://", "https://")):
         try:
             response = requests.get(file, stream=True, timeout=timeout)
             response.raise_for_status()
-            audio, sample_rate = sf.read(BytesIO(response.content), always_2d=True)
+            audio, sample_rate = read_audio(BytesIO(response.content), dtype="float32")
         except Exception as e:
             raise ValueError(
                 f"Failed to load audio from URL: {file} with error {e}"
             ) from e
     else:
-        audio, sample_rate = sf.read(file, always_2d=True)
+        audio, sample_rate = read_audio(file, dtype="float32")
 
     if sample_rate != sr:
         audio = resample_audio(audio, sample_rate, sr)
-    return np.array(audio).mean(axis=1)
+    audio = np.asarray(audio, dtype=np.float32)
+    return audio.mean(axis=1) if audio.ndim > 1 else audio
+
+
+def normalize_audio_features(features: mx.array) -> mx.array:
+    """Normalize mel spectrogram features for lossy audio formats (e.g., MP3)."""
+    return (features - mx.mean(features)) / (mx.std(features) + 1e-6)
+
+
+def load_video(
+    video_path: str,
+    fps: float = 2.0,
+    nframes: Optional[int] = None,
+    min_frames: int = 4,
+    max_frames: int = 768,
+    frame_factor: int = 2,
+) -> Tuple[np.ndarray, float]:
+    """Read a video file as a (T, C, H, W) numpy array.
+
+    Uniformly samples ``nframes`` frames — either a fixed count or derived
+    from ``fps`` — and returns the sampled frames alongside the effective
+    sampling fps.
+    """
+    import cv2
+
+    if video_path.startswith("file://"):
+        video_path = video_path[7:]
+
+    cap = cv2.VideoCapture(video_path)
+    if not cap.isOpened():
+        raise ValueError(f"Cannot open video: {video_path}")
+    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    video_fps = cap.get(cv2.CAP_PROP_FPS) or 1.0
+
+    def _round(n):
+        return round(n / frame_factor) * frame_factor
+
+    def _floor(n):
+        return math.floor(n / frame_factor) * frame_factor
+
+    def _ceil(n):
+        return math.ceil(n / frame_factor) * frame_factor
+
+    if nframes is not None:
+        n = _round(nframes)
+    else:
+        lo = _ceil(min_frames)
+        hi = _floor(min(max_frames, total_frames))
+        n = total_frames / video_fps * fps
+        n = min(max(n, lo), hi, total_frames)
+        n = _floor(n)
+    if not (frame_factor <= n <= total_frames):
+        cap.release()
+        raise ValueError(
+            f"nframes must be in [{frame_factor}, {total_frames}], got {n}."
+        )
+
+    indices = np.linspace(0, total_frames - 1, n).round().astype(int)
+    frames = []
+    for idx in indices:
+        cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
+        ret, frame = cap.read()
+        if not ret:
+            break
+        frames.append(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+    cap.release()
+    if not frames:
+        raise ValueError("No frames read from the video.")
+
+    video_np = np.transpose(np.stack(frames, axis=0), (0, 3, 1, 2))
+    sample_fps = n / max(total_frames, 1e-6) * video_fps
+    return video_np, sample_fps
 
 
 def process_inputs(
@@ -1606,14 +1512,17 @@ def process_inputs(
     for param in parameters.keys():
         if param in kwargs.keys():
             args[param] = kwargs.get(param, None)
-            break
 
     # Add audio if provided and supported
     if audio is not None and len(audio) > 0:
         if "audio" in parameters:
             args["audio"] = audio
+        elif "audios" in parameters:
+            args["audios"] = audio
         else:
-            raise ValueError(f"Processor {processor} does not support audio parameter")
+            raise ValueError(
+                f"Processor {processor.__class__.__name__} does not support audio parameter"
+            )
 
     return process_method(**args)
 
@@ -1639,23 +1548,6 @@ def process_inputs_with_fallback(
             **kwargs,
         )
     except Exception as e:
-        # Fallback to PyTorch tensors if MLX fails
-        if return_tensors != "pt":
-            try:
-                return process_inputs(
-                    processor,
-                    prompts=prompts,
-                    images=images,
-                    audio=audio,
-                    add_special_tokens=add_special_tokens,
-                    return_tensors="pt",
-                    **kwargs,
-                )
-            except Exception as fallback_error:
-                raise ValueError(
-                    f"Failed to process inputs with error: {fallback_error}"
-                ) from fallback_error
-
         raise ValueError(f"Failed to process inputs with error: {e}")
 
 
@@ -1663,6 +1555,7 @@ def prepare_inputs(
     processor,
     images=None,
     audio=None,
+    videos=None,
     prompts=None,
     image_token_index=None,
     resize_shape=None,
@@ -1670,10 +1563,18 @@ def prepare_inputs(
     padding=True,
     padding_side="left",
     pad_to_uniform_size=False,
+    return_tensors="mlx",
     **kwargs,
 ):
 
-    if not images and not audio:
+    has_images = images is not None and (
+        not hasattr(images, "__len__") or len(images) > 0
+    )
+    has_audio = audio is not None and (not hasattr(audio, "__len__") or len(audio) > 0)
+    has_videos = videos is not None and (
+        not hasattr(videos, "__len__") or len(videos) > 0
+    )
+    if not has_images and not has_audio and not has_videos:
         tokenizer = (
             processor.tokenizer if hasattr(processor, "tokenizer") else processor
         )
@@ -1685,58 +1586,32 @@ def prepare_inputs(
             add_special_tokens=add_special_tokens,
             padding=padding,
             padding_side=padding_side,
+            return_tensors=return_tensors,
         )
-        input_ids = mx.array([inputs.input_ids])
-        mask = mx.array([inputs.attention_mask])
+        input_ids = (
+            inputs.input_ids
+            if isinstance(inputs.input_ids, mx.array)
+            else mx.array(inputs.input_ids)
+        )
+        mask = (
+            inputs.attention_mask
+            if isinstance(inputs.attention_mask, mx.array)
+            else mx.array(inputs.attention_mask)
+        )
         return {
             "input_ids": input_ids,
             "attention_mask": mask,
         }
 
     # Process images
-    original_image_sources = None  # Track for pixel values caching
     if images is not None:
         if not isinstance(images, list):
             images = [images]
 
-        # Save original sources for pixel values caching (before they become PIL images)
-        original_image_sources = [
-            img if isinstance(img, str) else None
-            for img in images
-        ]
-
-        # Check pixel values cache BEFORE loading images (Production Caching Option 1)
-        # This can skip expensive image loading entirely on cache hits
-        cached_pixel_values_early = None
-        can_use_early_cache = (
-            PIXEL_VALUES_CACHE_ENABLED
-            and original_image_sources
-            and all(src is not None for src in original_image_sources)
-            and len(original_image_sources) == 1
-            # Only skip loading for BaseImageProcessor path (detected by checking processor type)
-            and hasattr(processor, "image_processor")
-            and isinstance(processor.image_processor, BaseImageProcessor)
-        )
-
-        if can_use_early_cache:
-            cached = get_cached_pixel_values(original_image_sources[0])
-            if cached is not None:
-                cached_pixel_values_early, _ = cached
-                if PIXEL_VALUES_CACHE_DEBUG:
-                    print(f"[PIXEL CACHE] EARLY HIT - skipping image loading")
-
         image_processor = (
             processor.image_processor if hasattr(processor, "image_processor") else None
         )
-
-        # Skip image loading if we have cached pixel_values (only for BaseImageProcessor path)
-        if cached_pixel_values_early is None:
-            # Use parallel loading for TTFT improvement (F3 optimization)
-            images, _ = load_images_parallel(images, image_processor, resize_shape)
-        else:
-            # We have cached pixel_values, but still need a placeholder for control flow
-            # The actual pixel_values will be injected later
-            images = [None]  # Placeholder
+        images = [process_image(img, resize_shape, image_processor) for img in images]
 
         # For batching, we need uniform image sizes. Instead of padding to the
         # largest image (which adds white borders that hurt accuracy), we resize
@@ -1798,9 +1673,16 @@ def prepare_inputs(
     ):
         is_qwen3_omni_moe = True
 
+    is_lossy_audio = False
     if audio is not None and len(audio) > 0:
         if not isinstance(audio, list):
             audio = [audio]
+
+        # Check if any audio file is a lossy format (MP3, AAC, OGG, etc.)
+        lossy_extensions = {".mp3", ".m4a"}
+        is_lossy_audio = any(
+            str(f).lower().endswith(tuple(lossy_extensions)) for f in audio
+        )
 
         if len(audio) > 1:
             print(
@@ -1833,33 +1715,34 @@ def prepare_inputs(
             )
         else:
             feature_extractor = getattr(processor, "feature_extractor", None)
-            if feature_extractor is not None:
-                audio = [
-                    load_audio(audio_file, sr=feature_extractor.sampling_rate)
-                    for audio_file in audio
-                ]
-            else:
-                audio = [
-                    load_audio(audio_file, sr=processor.feature_extractor.sampling_rate)
-                    for audio_file in audio
-                ]
+            sr = (
+                getattr(feature_extractor, "sampling_rate", 16000)
+                if feature_extractor is not None
+                else 16000
+            )
+            audio = [load_audio(audio_file, sr=sr) for audio_file in audio]
+
+    video_fps = None
+    if has_videos:
+        if not isinstance(videos, list):
+            videos = [videos]
+        fps_hint = kwargs.pop("fps", 2.0)
+        loaded, video_fps = [], []
+        for v in videos:
+            arr, s_fps = (
+                load_video(str(v), fps=fps_hint)
+                if isinstance(v, (str, bytes))
+                else (v, fps_hint)
+            )
+            loaded.append(arr)
+            video_fps.append(s_fps)
+        videos = loaded
 
     model_inputs = {}
 
-    # Check if processor is Qwen2VL/Qwen3VL type which uses a different image placeholder format
-    # These processors have their own image token insertion logic and should use process_inputs_with_fallback
-    processor_class_name = processor.__class__.__name__.lower()
-    is_qwen_vl_processor = "qwen2vl" in processor_class_name or "qwen3vl" in processor_class_name
-
-    # Check if prompts use <image> placeholder format
-    prompts_list = [prompts] if not isinstance(prompts, list) else prompts
-    uses_image_placeholder = any("<image>" in p for p in prompts_list) if prompts_list else False
-
     if hasattr(processor, "image_processor") and isinstance(
         processor.image_processor, BaseImageProcessor
-    ) and uses_image_placeholder and not is_qwen_vl_processor:
-        # This path is for processors that use <image> as the image placeholder
-        # Qwen2VL/3VL and similar models use different format and should use process_inputs_with_fallback
+    ):
         if not isinstance(prompts, list):
             prompts = [prompts]
 
@@ -1883,26 +1766,8 @@ def prepare_inputs(
             input_ids.append(mx.array(ids + padding))
 
         model_inputs["input_ids"] = mx.array(input_ids)
-
-        # Use early cached pixel_values if available (skipped image loading)
-        if cached_pixel_values_early is not None:
-            # Cache HIT - use cached pixel_values, already skipped image loading
-            model_inputs["pixel_values"] = cached_pixel_values_early
-        else:
-            # Cache MISS - preprocess and cache
-            pixel_values = processor.image_processor.preprocess(images=images)
-            model_inputs["pixel_values"] = mx.array(np.stack(pixel_values))
-
-            # Cache the result for future requests
-            if (
-                PIXEL_VALUES_CACHE_ENABLED
-                and original_image_sources
-                and all(src is not None for src in original_image_sources)
-                and len(original_image_sources) == 1
-            ):
-                original_size = (images[0].height, images[0].width) if hasattr(images[0], 'height') else (0, 0)
-                cache_pixel_values(original_image_sources[0], model_inputs["pixel_values"], original_size)
-
+        pixel_values = processor.image_processor.preprocess(images=images)
+        model_inputs["pixel_values"] = mx.array(np.stack(pixel_values))
         model_inputs["attention_mask"] = mx.array(
             [(ids != processor.pad_token_id) for ids in input_ids]
         ).astype(mx.int32)
@@ -1911,49 +1776,18 @@ def prepare_inputs(
         if hasattr(processor, "tokenizer") and processor.tokenizer.pad_token is None:
             processor.tokenizer.pad_token = processor.tokenizer.eos_token
 
-        # For Qwen2VL/3VL processors, apply chat template to format prompts correctly
-        # These processors expect <|vision_start|><|image_pad|><|vision_end|> format
-        # Skip if prompt is already templated (e.g., when called from server which applies its own template)
-        formatted_prompts = prompts
-        if is_qwen_vl_processor and hasattr(processor, 'apply_chat_template'):
-            # Check if prompt is already chat-templated (contains Qwen VL markers)
-            prompts_check = prompts if isinstance(prompts, str) else prompts[0] if prompts else ""
-            already_templated = "<|vision_start|>" in prompts_check or "<|im_start|>" in prompts_check
-
-            if not already_templated:
-                num_images = len(images) if images else 0
-                # Build messages in the format expected by Qwen VL chat template
-                if not isinstance(prompts, list):
-                    prompts_list = [prompts]
-                else:
-                    prompts_list = prompts
-
-                formatted_prompts = []
-                for p in prompts_list:
-                    messages = [{'role': 'user', 'content': []}]
-                    # Add image placeholders
-                    for _ in range(num_images):
-                        messages[0]['content'].append({'type': 'image'})
-                    messages[0]['content'].append({'type': 'text', 'text': p})
-
-                    try:
-                        formatted = processor.apply_chat_template(
-                            messages, tokenize=False, add_generation_prompt=True
-                        )
-                        formatted_prompts.append(formatted)
-                    except Exception:
-                        # Fallback to original prompt if chat template fails
-                        formatted_prompts.append(p)
-
-                if not isinstance(prompts, list):
-                    formatted_prompts = formatted_prompts[0]
-
+        extra = {}
+        if has_videos:
+            extra["videos"] = videos
+            if video_fps is not None:
+                extra["fps"] = video_fps
         inputs = process_inputs_with_fallback(
             processor,
             images=images,
             audio=audio,
-            prompts=formatted_prompts,
+            prompts=prompts,
             add_special_tokens=add_special_tokens,
+            **extra,
             **kwargs,
         )
 
@@ -1968,32 +1802,12 @@ def prepare_inputs(
         # Convert inputs to model_inputs with mx.array if present
         for key, value in inputs.items():
             if key not in model_inputs:
-                if isinstance(value, (str, list, mx.array)):
+                if value is None:
+                    model_inputs[key] = value
+                elif isinstance(value, (str, list, mx.array)):
                     model_inputs[key] = value
                 else:
                     model_inputs[key] = mx.array(value)
-
-        # Pixel values caching for regular processor path (Production Caching Option 1)
-        # For this path, we still need to run the processor for tokenization, but we can
-        # replace the pixel_values with cached ones (already evaluated tensors = faster)
-        if (
-            PIXEL_VALUES_CACHE_ENABLED
-            and "pixel_values" in model_inputs
-            and original_image_sources
-            and all(src is not None for src in original_image_sources)
-            and len(original_image_sources) == 1
-        ):
-            cached = get_cached_pixel_values(original_image_sources[0])
-            if cached is not None:
-                # Cache HIT - use cached pixel_values (already evaluated)
-                cached_pv, _ = cached
-                model_inputs["pixel_values"] = cached_pv
-                if PIXEL_VALUES_CACHE_DEBUG:
-                    print(f"[PIXEL CACHE] REPLACED processor pixel_values with cached tensor")
-            else:
-                # Cache MISS - cache the pixel_values for next time
-                original_size = (images[0].height, images[0].width) if images and hasattr(images[0], 'height') else (0, 0)
-                cache_pixel_values(original_image_sources[0], model_inputs["pixel_values"], original_size)
 
     if audio_inputs is not None:
         model_inputs["input_features"] = mx.array(audio_inputs["input_features"])
@@ -2003,6 +1817,15 @@ def prepare_inputs(
         model_inputs["audio_feature_lengths"] = mx.array(
             audio_feature_lengths, dtype=mx.int32
         )
+
+    if is_lossy_audio and "input_features" in model_inputs:
+        f = model_inputs["input_features"]
+        if isinstance(f, list):
+            model_inputs["input_features"] = [
+                normalize_audio_features(mx.array(x)) for x in f
+            ]
+        else:
+            model_inputs["input_features"] = normalize_audio_features(f)
 
     return model_inputs
 
@@ -2084,13 +1907,17 @@ class StoppingCriteria:
             raise ValueError("Processor is not provided")
 
         if new_eos_token_ids is not None:
-            if isinstance(new_eos_token_ids, str):
+            if isinstance(new_eos_token_ids, (str, int)):
                 new_eos_token_ids = [new_eos_token_ids]
-            new_eos_token_ids = [
-                self.tokenizer.encode(" " + token, add_special_tokens=False)[-1]
-                for token in new_eos_token_ids
-            ]
-            self.eos_token_ids.extend(new_eos_token_ids)
+            resolved = []
+            for token in new_eos_token_ids:
+                if isinstance(token, int):
+                    resolved.append(token)
+                elif isinstance(token, str):
+                    resolved.append(
+                        self.tokenizer.encode(" " + token, add_special_tokens=False)[-1]
+                    )
+            self.eos_token_ids.extend(resolved)
 
     def reset(self, eos_token_ids: List[int] = None):
         eos_token_ids = (
@@ -2105,6 +1932,88 @@ class StoppingCriteria:
 
     def __call__(self, input_ids: mx.array) -> bool:
         return input_ids in self.eos_token_ids
+
+
+class ThinkingBudgetCriteria:
+    """
+    Enforces a budget on thinking tokens.
+
+    Tracks tokens within thinking blocks (between start and end tokens) and
+    forces a closing sequence (e.g. ``\\n</think>``) when budget is exceeded.
+    """
+
+    def __init__(
+        self,
+        tokenizer,
+        thinking_budget: int,
+        thinking_end_token: str = "</think>",
+        thinking_start_token: Optional[str] = None,
+        enable_thinking: bool = False,
+    ):
+        self.tokenizer = tokenizer
+        self.thinking_budget = thinking_budget
+        self.enable_thinking = enable_thinking
+
+        # Resolve token IDs from strings
+        self.thinking_end_token_id = tokenizer.encode(
+            thinking_end_token, add_special_tokens=False
+        )[-1]
+
+        self.thinking_start_token_id = tokenizer.encode(
+            thinking_start_token, add_special_tokens=False
+        )[-1]
+
+        self._forced_sequence: List[int] = []
+        newline_ids = tokenizer.encode("\n", add_special_tokens=False)
+        if newline_ids:
+            self._forced_sequence.append(newline_ids[-1])
+        self._forced_sequence.append(self.thinking_end_token_id)
+        self._forced_index = 0
+
+        self.in_thinking = self.enable_thinking
+        self.thinking_token_count = 0
+        self.budget_exceeded = False
+        self.forced_token_id = None
+
+    def reset_thinking_state(self):
+        """Reset thinking state between generations."""
+        self.in_thinking = self.enable_thinking
+        self.thinking_token_count = 0
+        self.budget_exceeded = False
+        self._forced_index = 0
+
+    def __call__(self, token_id: int) -> Optional[int]:
+        """Process a token and return a forced token ID if budget exceeded, else None."""
+        if self.enable_thinking and token_id == self.thinking_start_token_id:
+            self.in_thinking = True
+            return None
+
+        if token_id == self.thinking_end_token_id:
+            self.in_thinking = False
+            self.budget_exceeded = False
+            self._forced_index = 0
+            return None
+
+        if self.in_thinking:
+            self.thinking_token_count += 1
+            if self.thinking_token_count > self.thinking_budget:
+                self.budget_exceeded = True
+
+        if self.budget_exceeded and self._forced_index < len(self._forced_sequence):
+            forced = self._forced_sequence[self._forced_index]
+            self._forced_index += 1
+            self.forced_token_id = forced
+            return forced
+
+        self.forced_token_id = None
+        return None
+
+    def apply_forced_token(self, next_y: mx.array) -> Optional[mx.array]:
+        if self.forced_token_id is not None and self.enable_thinking:
+            next_y = mx.array([self.forced_token_id])
+            self.forced_token_id = None
+            return next_y
+        return next_y
 
 
 def print_array_report(t: mx.array, label: Optional[str]) -> dict:

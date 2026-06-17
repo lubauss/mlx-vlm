@@ -1,35 +1,9 @@
-"""
-Optimized Qwen3-VL Language Model for Apple Silicon Metal
-=========================================================
-
-This is a drop-in replacement for mlx_vlm/models/qwen3_vl/language.py
-with the following optimizations:
-
-1. FastRMSNorm: Uses mx.fast.rms_norm() instead of nn.RMSNorm
-   - ~5-10% speedup on attention normalization
-   - Same pattern used by Gemma3 in mlx-vlm
-
-2. Compiled residual connections: Uses @mx.compile for hot paths
-   - Enables MLX graph optimization
-   - ~3-5% speedup on residual additions
-
-Installation:
-    cp qwen3_vl_optimized_language.py \
-       ~/.venv-vllm-metal/lib/python3.12/site-packages/mlx_vlm/models/qwen3_vl/language.py
-
-Or backup and replace:
-    cd ~/.venv-vllm-metal/lib/python3.12/site-packages/mlx_vlm/models/qwen3_vl/
-    cp language.py language.py.bak
-    cp /path/to/qwen3_vl_optimized_language.py language.py
-"""
-
 from functools import partial
 from typing import Optional
 
 import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
-from mlx_lm.models.switch_layers import SwitchGLU
 
 from ..base import (
     LanguageModelOutput,
@@ -37,101 +11,47 @@ from ..base import (
     scaled_dot_product_attention,
 )
 from ..cache import KVCache
+from ..rope_utils import MRoPERotaryEmbedding
+from ..rope_utils import apply_multimodal_rotary_pos_emb as _apply_mrope
 from .config import ModelConfig, TextConfig
 
 
-# =============================================================================
-# OPTIMIZATION 1: Fast RMS Norm using mx.fast.rms_norm
-# =============================================================================
+# ===== QUESTMIND PATCH =====
+# Fast RMSNorm and compiled residual additions for Apple Silicon throughput.
 class FastRMSNorm(nn.Module):
-    """
-    Optimized RMSNorm using mx.fast.rms_norm for better Metal performance.
-
-    This is the same pattern used by Gemma3 in mlx-vlm and provides
-    significant speedup on Apple Silicon GPUs.
-    """
     def __init__(self, dims: int, eps: float = 1e-5):
         super().__init__()
         self.weight = mx.ones((dims,))
         self.eps = eps
-        self.dims = dims
 
     def __call__(self, x):
         return mx.fast.rms_norm(x, self.weight, self.eps)
 
 
-# =============================================================================
-# OPTIMIZATION 2: Compiled functions for hot paths
-# =============================================================================
 @partial(mx.compile, shapeless=True)
 def compiled_add(x, y):
-    """Compiled addition for residual connections."""
     return x + y
 
 
-class Qwen3VLRotaryEmbedding:
+class Qwen3VLRotaryEmbedding(MRoPERotaryEmbedding):
     def __init__(
-        self, dim, max_position_embeddings=2048, base=10000, rope_scaling=None
+        self,
+        dim,
+        max_position_embeddings=2048,
+        base=10000,
+        rope_scaling=None,
     ):
-        self.dim = dim
-        self.max_position_embeddings = max_position_embeddings
-        self.base = base
-
-        inv_freq = 1.0 / (
-            self.base ** (mx.arange(0, self.dim, 2).astype(mx.float32) / self.dim)
+        super().__init__(
+            dim,
+            max_position_embeddings=max_position_embeddings,
+            base=base,
+            rope_scaling=rope_scaling,
+            style="interleaved",
         )
-        self.inv_freq = inv_freq
-
-        self.mrope_section = rope_scaling.get("mrope_section", [24, 20, 20])
-
-    def apply_interleaved_mrope(self, freqs, mrope_section):
-        """Apply interleaved MRoPE to 3D rotary embeddings."""
-        freqs_t = freqs[0]
-        for dim, offset in enumerate((1, 2), start=1):
-            length = mrope_section[dim] * 3
-            idx = slice(offset, length, 3)
-            freqs_t[..., idx] = freqs[dim, ..., idx]
-        return freqs_t
-
-    def __call__(self, x, position_ids):
-        if position_ids.ndim == 2:
-            position_ids = mx.broadcast_to(
-                position_ids[None, ...],
-                (3, position_ids.shape[0], position_ids.shape[1]),
-            )
-
-        inv_freq_expanded = mx.broadcast_to(
-            self.inv_freq[None, None, :, None].astype(mx.float32),
-            (3, position_ids.shape[1], self.inv_freq.shape[0], 1),
-        )
-        position_ids_expanded = position_ids[:, :, None, :].astype(mx.float32)
-
-        freqs = inv_freq_expanded @ position_ids_expanded
-        freqs = mx.swapaxes(freqs, 2, 3)
-        freqs = self.apply_interleaved_mrope(freqs, self.mrope_section)
-        emb = mx.concatenate([freqs, freqs], axis=-1)
-        cos = mx.cos(emb)
-        sin = mx.sin(emb)
-
-        return cos.astype(x.dtype), sin.astype(x.dtype)
-
-
-def rotate_half(x):
-    """Rotates half the hidden dims of the input."""
-    x1 = x[..., : x.shape[-1] // 2]
-    x2 = x[..., x.shape[-1] // 2 :]
-    return mx.concatenate([-x2, x1], axis=-1)
 
 
 def apply_multimodal_rotary_pos_emb(q, k, cos, sin, unqueeze_dim=1):
-    """Applies Rotary Position Embedding with Multimodal Sections."""
-    cos = mx.expand_dims(cos, axis=unqueeze_dim)
-    sin = mx.expand_dims(sin, axis=unqueeze_dim)
-
-    q_embed = (q * cos) + (rotate_half(q) * sin)
-    k_embed = (k * cos) + (rotate_half(k) * sin)
-
-    return q_embed, k_embed
+    return _apply_mrope(q, k, cos, sin, style="interleaved", unsqueeze_dim=unqueeze_dim)
 
 
 class Attention(nn.Module):
@@ -153,7 +73,6 @@ class Attention(nn.Module):
         self.v_proj = nn.Linear(dim, n_kv_heads * head_dim, bias=False)
         self.o_proj = nn.Linear(n_heads * head_dim, dim, bias=False)
 
-        # OPTIMIZATION: Use FastRMSNorm instead of nn.RMSNorm
         self.q_norm = FastRMSNorm(dims=head_dim, eps=args.rms_norm_eps)
         self.k_norm = FastRMSNorm(dims=head_dim, eps=args.rms_norm_eps)
 
@@ -172,11 +91,13 @@ class Attention(nn.Module):
         mask: Optional[mx.array] = None,
         cache: Optional[KVCache] = None,
         position_ids: Optional[mx.array] = None,
+        position_embeddings: Optional[tuple[mx.array, mx.array]] = None,
     ) -> mx.array:
         B, L, D = x.shape
 
         queries, keys, values = self.q_proj(x), self.k_proj(x), self.v_proj(x)
 
+        # Prepare the queries, keys and values for the attention computation
         queries = self.q_norm(
             queries.reshape(B, L, self.n_heads, self.head_dim)
         ).transpose(0, 2, 1, 3)
@@ -188,21 +109,39 @@ class Attention(nn.Module):
         )
 
         kv_seq_len = keys.shape[-2]
+        # Use cache._idx (the Python-int cursor) when available so the mask
+        # slice matches the cache size after update_and_fetch. cache.offset is
+        # per-row in batched mode, where max(offset) < _idx if any row carries
+        # left padding — slicing on it then under-sizes the mask.
+        if cache is not None:
+            cache_size = cache._idx if hasattr(cache, "_idx") else cache.offset
+        else:
+            cache_size = 0
 
         if position_ids is None:
-            kv_seq_len += cache.offset + 1
-            position_ids = mx.arange(cache.offset, cache.offset + L)
+            kv_seq_len += cache.offset + 1 if cache is not None else 0
+            offset_for_pos = cache.offset if cache is not None else 0
+            position_ids = mx.arange(offset_for_pos, offset_for_pos + L)
             position_ids = mx.expand_dims(position_ids, axis=0)
             position_ids = mx.tile(position_ids, (3, 1, 1))
         else:
-            kv_seq_len += cache.offset + 1 if cache is not None else 0
+            kv_seq_len += cache_size
 
-        cos, sin = self.rotary_emb(values, position_ids)
+        if position_embeddings is None:
+            queries, keys = self.rotary_emb.apply_rotary(
+                queries,
+                keys,
+                position_ids,
+                unsqueeze_dim=1,
+            )
+        else:
+            cos, sin = position_embeddings
+            queries, keys = apply_multimodal_rotary_pos_emb(queries, keys, cos, sin)
 
         if mask is not None and isinstance(mask, mx.array):
-            mask = mask[..., :kv_seq_len]
-
-        queries, keys = apply_multimodal_rotary_pos_emb(queries, keys, cos, sin)
+            if isinstance(kv_seq_len, mx.array):
+                kv_seq_len = kv_seq_len.max().item()
+            mask = mask[..., : int(kv_seq_len)]
 
         if cache is not None:
             keys, values = cache.update_and_fetch(keys, values)
@@ -231,7 +170,6 @@ class Qwen3VLDecoderLayer(nn.Module):
         self.hidden_size = args.hidden_size
         self.self_attn = Attention(args)
 
-        # OPTIMIZATION: Use FastRMSNorm for layer norms
         self.input_layernorm = FastRMSNorm(args.hidden_size, eps=args.rms_norm_eps)
         self.post_attention_layernorm = FastRMSNorm(
             args.hidden_size, eps=args.rms_norm_eps
@@ -245,9 +183,15 @@ class Qwen3VLDecoderLayer(nn.Module):
         mask: Optional[mx.array] = None,
         cache: Optional[KVCache] = None,
         position_ids: Optional[mx.array] = None,
+        position_embeddings: Optional[tuple[mx.array, mx.array]] = None,
     ) -> mx.array:
-        r = self.self_attn(self.input_layernorm(x), mask, cache, position_ids)
-        # OPTIMIZATION: Use compiled addition for residual
+        r = self.self_attn(
+            self.input_layernorm(x),
+            mask=mask,
+            cache=cache,
+            position_ids=position_ids,
+            position_embeddings=position_embeddings,
+        )
         h = compiled_add(x, r)
         r = self.mlp(self.post_attention_layernorm(h))
         out = compiled_add(h, r)
@@ -266,7 +210,6 @@ class Qwen3VLModel(nn.Module):
             Qwen3VLDecoderLayer(args=args, layer_idx=layer_idx)
             for layer_idx in range(args.num_hidden_layers)
         ]
-        # OPTIMIZATION: Use FastRMSNorm for final norm
         self.norm = FastRMSNorm(args.hidden_size, eps=args.rms_norm_eps)
 
     def __call__(
@@ -279,38 +222,31 @@ class Qwen3VLModel(nn.Module):
         # args for deepstack
         visual_pos_masks: Optional[mx.array] = None,
         deepstack_visual_embeds: Optional[mx.array] = None,
-        # Staged forward pass support for selective layer recomputation
-        layer_start: int = 0,
-        layer_end: Optional[int] = None,
-        skip_final_norm: bool = False,
     ):
-        if layer_end is None:
-            layer_end = len(self.layers)
-
-        # Only embed tokens if starting from layer 0
-        if layer_start == 0:
-            if inputs_embeds is None:
-                h = self.embed_tokens(inputs)
-            else:
-                h = inputs_embeds
+        if inputs_embeds is None:
+            h = self.embed_tokens(inputs)
         else:
-            # For non-zero start, inputs_embeds must be provided (intermediate hidden states)
-            if inputs_embeds is None:
-                raise ValueError("inputs_embeds must be provided when layer_start > 0")
             h = inputs_embeds
 
         if cache is None:
             cache = [None] * len(self.layers)
 
         if mask is None:
-            mask = create_attention_mask(h, cache)
+            mask = create_attention_mask(
+                h, cache[0] if cache and cache[0] is not None else cache
+            )
+        position_embeddings = None
+        if (
+            position_ids is not None
+            and self.layers
+            and not self.layers[0].self_attn.rotary_emb.fused_apply
+        ):
+            position_embeddings = self.layers[0].self_attn.rotary_emb(h, position_ids)
 
-        # Process only the specified layer range
-        for layer_idx in range(layer_start, layer_end):
-            layer = self.layers[layer_idx]
-            c = cache[layer_idx]
-            h = layer(h, mask, c, position_ids)
-            # Add deepstack visual embeds (only for layers 0 to len(deepstack_visual_embeds)-1)
+        for layer_idx, (layer, c) in enumerate(zip(self.layers, cache)):
+            h = layer(h, mask, c, position_ids, position_embeddings)
+            # Add deepstack visual embeds
+            # add visual features to the hidden states of first several layers
             if deepstack_visual_embeds is not None and layer_idx in range(
                 len(deepstack_visual_embeds)
             ):
@@ -320,9 +256,6 @@ class Qwen3VLModel(nn.Module):
                     deepstack_visual_embeds[layer_idx],
                 )
 
-        # Skip final norm for intermediate outputs (staged forward pass)
-        if skip_final_norm:
-            return h
         return self.norm(h)
 
     def _deepstack_process(
@@ -331,31 +264,30 @@ class Qwen3VLModel(nn.Module):
         visual_pos_masks: mx.array,
         visual_embeds: mx.array,
     ):
+
         batch_size = hidden_states.shape[0]
 
-        # For batched inputs, visual_embeds contains ALL visual tokens concatenated.
-        # We need to slice it per-batch based on how many visual tokens each item has.
-        visual_token_counts = [int(visual_pos_masks[b].sum()) for b in range(batch_size)]
-        visual_embed_offset = 0
-
         updated_batches = []
+        offset = 0
         for b in range(batch_size):
             batch_mask = visual_pos_masks[b]
             batch_hidden = hidden_states[b]
 
             batch_indices = mx.array(np.where(batch_mask)[0], dtype=mx.uint32)
-            num_visual_tokens = visual_token_counts[b]
 
-            if num_visual_tokens == 0:
+            n_visual = len(batch_indices)
+            if n_visual == 0:
                 updated_batches.append(batch_hidden)
                 continue
 
-            # Slice visual embeddings for this batch item
-            batch_visual_embeds = visual_embeds[visual_embed_offset:visual_embed_offset + num_visual_tokens]
-            visual_embed_offset += num_visual_tokens
+            sample_embeds = visual_embeds[offset : offset + n_visual]
+            offset += n_visual
+            if sample_embeds.shape[0] != n_visual:
+                updated_batches.append(batch_hidden)
+                continue
 
-            batch_result = mx.array(batch_hidden)
-            batch_result = batch_result.at[batch_indices].add(batch_visual_embeds)
+            batch_result = mx.array(batch_hidden)  # avoid modifying in-place
+            batch_result = batch_result.at[batch_indices].add(sample_embeds)
 
             updated_batches.append(batch_result)
 
@@ -370,6 +302,7 @@ class LanguageModel(nn.Module):
         self.model_type = args.model_type
         self.model = Qwen3VLModel(args)
         self._rope_deltas = None
+        self._position_ids = None
 
         if not args.tie_word_embeddings:
             self.lm_head = nn.Linear(args.hidden_size, args.vocab_size, bias=False)
@@ -401,21 +334,20 @@ class LanguageModel(nn.Module):
             )
             image_index, video_index = 0, 0
             for i, input_ids in enumerate(total_input_ids):
-                input_ids = mx.where(
-                    attention_mask[i] == 1, input_ids, mx.zeros_like(input_ids)
-                )
+                row_mask = attention_mask[i].tolist()
+                input_tokens = [
+                    token
+                    for token, keep in zip(input_ids.tolist(), row_mask)
+                    if keep == 1
+                ]
                 image_nums, video_nums = 0, 0
-                vision_start_indices = mx.sum(
-                    mx.where(
-                        input_ids == vision_start_token_id,
-                        mx.arange(input_ids.shape[0]),
-                        mx.zeros_like(input_ids),
-                    )
-                )
-                vision_tokens = input_ids[vision_start_indices + 1]
-                image_nums = (vision_tokens == image_token_id).sum().item()
-                video_nums = (vision_tokens == video_token_id).sum().item()
-                input_tokens = input_ids.tolist()
+                vision_tokens = [
+                    input_tokens[idx + 1]
+                    for idx, token in enumerate(input_tokens[:-1])
+                    if token == vision_start_token_id
+                ]
+                image_nums = sum(token == image_token_id for token in vision_tokens)
+                video_nums = sum(token == video_token_id for token in vision_tokens)
                 llm_pos_ids_list: list = []
                 st = 0
                 remain_images, remain_videos = image_nums, video_nums
@@ -461,23 +393,29 @@ class LanguageModel(nn.Module):
                     index = mx.broadcast_to(index, (3, text_len))
                     index = index + st_idx
                     llm_pos_ids_list.append(index)
-                    t_index = mx.arange(llm_grid_t).reshape(llm_grid_t, 1)
+                    t_index = mx.arange(llm_grid_t).reshape(
+                        llm_grid_t, 1
+                    )  # Equivalent to .view(-1, 1)
                     t_index = mx.broadcast_to(
                         t_index, (llm_grid_t, llm_grid_h * llm_grid_w)
-                    )
-                    t_index = t_index.flatten()
+                    )  # Equivalent to expand()
+                    t_index = t_index.flatten()  # Flattens to 1D
 
-                    h_index = mx.arange(llm_grid_h).reshape(1, llm_grid_h, 1)
+                    h_index = mx.arange(llm_grid_h).reshape(
+                        1, llm_grid_h, 1
+                    )  # Equivalent to .view(1, -1)
                     h_index = mx.broadcast_to(
                         h_index, (llm_grid_t, llm_grid_h, llm_grid_w)
-                    )
-                    h_index = h_index.flatten()
+                    )  # Equivalent to expand()
+                    h_index = h_index.flatten()  # Flattens to 1D
 
-                    w_index = mx.arange(llm_grid_w).reshape(1, 1, llm_grid_w)
+                    w_index = mx.arange(llm_grid_w).reshape(
+                        1, 1, llm_grid_w
+                    )  # Equivalent to .view(1, -1)
                     w_index = mx.broadcast_to(
                         w_index, (llm_grid_t, llm_grid_h, llm_grid_w)
-                    )
-                    w_index = w_index.flatten()
+                    )  # Equivalent to expand()
+                    w_index = w_index.flatten()  # Flattens to 1D
 
                     llm_pos_ids_list.append(
                         mx.stack([t_index, h_index, w_index]) + text_len + st_idx
@@ -491,13 +429,29 @@ class LanguageModel(nn.Module):
                     )
                     text_len = len(input_tokens) - st
 
-                    t_index = mx.arange(text_len).reshape(1, text_len)
-                    t_index = mx.broadcast_to(t_index, (3, text_len))
+                    t_index = mx.arange(text_len).reshape(
+                        1, text_len
+                    )  # Equivalent to .view(-1, 1)
+                    t_index = mx.broadcast_to(
+                        t_index, (3, text_len)
+                    )  # Equivalent to expand(3, -1)
 
                     llm_pos_ids_list.append(t_index + st_idx)
 
                 llm_positions = mx.concatenate(llm_pos_ids_list, axis=1).reshape(3, -1)
-                mask = mx.array(attention_mask[i] == 1)
+                compact_max_position = llm_positions.max()
+                padded_positions = [[1] * total_input_ids.shape[1] for _ in range(3)]
+                compact_positions = llm_positions.tolist()
+                compact_idx = 0
+                for col, keep in enumerate(row_mask):
+                    if keep == 1:
+                        for dim in range(3):
+                            padded_positions[dim][col] = compact_positions[dim][
+                                compact_idx
+                            ]
+                        compact_idx += 1
+                llm_positions = mx.array(padded_positions, dtype=position_ids.dtype)
+                mask = mx.array(row_mask, dtype=mx.bool_)
                 expanded_mask = mx.expand_dims(mask, axis=0)
                 expanded_mask = mx.broadcast_to(expanded_mask, (3, 1, mask.shape[0]))
                 expanded_positions = mx.expand_dims(llm_positions, axis=1)
@@ -514,9 +468,9 @@ class LanguageModel(nn.Module):
                 )
                 position_ids = updated_position_ids
                 mrope_position_deltas.append(
-                    llm_positions.max() + 1 - len(total_input_ids[i])
+                    compact_max_position + 1 - len(input_tokens)
                 )
-            mrope_position_deltas = mx.array(mrope_position_deltas)[0]
+            mrope_position_deltas = mx.array(mrope_position_deltas).reshape(-1, 1)
             return position_ids, mrope_position_deltas
         else:
             if attention_mask is not None:
@@ -524,16 +478,12 @@ class LanguageModel(nn.Module):
                 position_ids = mx.where(
                     attention_mask == 0, mx.ones_like(position_ids), position_ids
                 )
-                position_ids = mx.expand_dims(position_ids[0], axis=0)
-                position_ids = mx.tile(position_ids, (3, 1, 1))
-                max_position_ids = position_ids.max(0, keepdims=False)[0].max(
-                    -1, keepdims=True
-                )[0]
+                max_position_ids = position_ids.max(axis=-1, keepdims=True)
                 mrope_position_deltas = max_position_ids + 1 - attention_mask.shape[-1]
             else:
                 position_ids = mx.arange(input_ids.shape[1]).reshape(1, -1)
                 position_ids = mx.broadcast_to(
-                    position_ids, (3, input_ids.shape[0], input_ids.shape[1])
+                    position_ids, (input_ids.shape[0], input_ids.shape[1])
                 )
                 mrope_position_deltas = mx.zeros(
                     [input_ids.shape[0], 1],
@@ -550,65 +500,147 @@ class LanguageModel(nn.Module):
         # args for deepstack
         visual_pos_masks: Optional[mx.array] = None,
         deepstack_visual_embeds: Optional[mx.array] = None,
-        # Staged forward pass support
-        layer_start: int = 0,
-        layer_end: Optional[int] = None,
-        skip_final_norm: bool = False,
         **kwargs,
     ):
-
         position_ids = kwargs.pop("position_ids", None)
         pixel_values = kwargs.pop("pixel_values", None)
         image_grid_thw = kwargs.pop("image_grid_thw", None)
         video_grid_thw = kwargs.pop("video_grid_thw", None)
-        # reset rope_deltas when processing a new image/video
+        rope_deltas_kw = kwargs.pop("rope_deltas", None)
+        # reset rope_deltas and position_ids when processing a new image/video
         if pixel_values is not None:
             self._rope_deltas = None
+            self._position_ids = None
 
+        # Use ``cache._idx`` — the Python-int token counter — instead of
+        # syncing on ``cache[0].offset``. See Qwen2.5-VL for details.
         cache_offset = 0
+        cache_offset_array = None  # For per-sequence offsets in batch mode
         if cache and cache[0] is not None:
-            offset = cache[0].offset
-            if isinstance(offset, int):
-                cache_offset = offset
-            elif isinstance(offset, mx.array):
-                cache_offset = (offset if offset.ndim == 0 else offset[0]).item()
-            else:
-                raise ValueError(f"Unexpected cache offset type: {type(offset)}")
+            c0 = cache[0]
+            cache_offset = c0._idx if hasattr(c0, "_idx") else c0.offset
+            if isinstance(c0.offset, mx.array) and c0.offset.ndim > 0:
+                cache_offset_array = c0.offset
 
-        if position_ids is None and (mask is None or mask.ndim == 2):
+        if (
+            visual_pos_masks is not None
+            and visual_pos_masks.shape[-1] != inputs.shape[-1]
+        ):
+            # Align the full-prompt visual mask with the current model window.
+            if cache_offset_array is None:
+                start = (
+                    int(cache_offset.item())
+                    if isinstance(cache_offset, mx.array)
+                    else int(cache_offset)
+                )
+                window = inputs.shape[1]
+                # Slice deepstack embeds to this window too; _deepstack_process reads from offset 0.
+                if deepstack_visual_embeds is not None:
+                    n_before = int(visual_pos_masks[:, :start].sum().item())
+                    n_window = int(
+                        visual_pos_masks[:, start : start + window].sum().item()
+                    )
+                    deepstack_visual_embeds = [
+                        embeds[n_before : n_before + n_window]
+                        for embeds in deepstack_visual_embeds
+                    ]
+                visual_pos_masks = visual_pos_masks[:, start : start + window]
+            else:
+                rows = []
+                for b in range(visual_pos_masks.shape[0]):
+                    start = int(cache_offset_array[b].item())
+                    rows.append(
+                        visual_pos_masks[b : b + 1, start : start + inputs.shape[1]]
+                    )
+                visual_pos_masks = mx.concatenate(rows, axis=0)
+
+        # Check if mask shape matches input shape (for chunked prefill compatibility)
+        rope_mask = mask
+        if mask is not None and mask.shape[-1] != inputs.shape[-1]:
+            rope_mask = None
+
+        if position_ids is None and (rope_mask is None or rope_mask.ndim == 2):
             # Calculate RoPE index once per generation in the pre-fill stage only
-            if (
-                (cache is not None and cache[0] is not None and (cache_offset == 0))
+            recalc_condition = (
+                (
+                    cache is not None
+                    and cache[0] is not None
+                    and (cache_offset_array is None and cache_offset == 0)
+                )
                 or self._rope_deltas is None
                 or cache is None
-            ):
-                position_ids, rope_deltas = self.get_rope_index(
-                    inputs, image_grid_thw, video_grid_thw, mask
-                )
-                self._rope_deltas = rope_deltas
+            )
+            if recalc_condition:
+                if self._position_ids is not None:
+                    batch_size, seq_length = inputs.shape
+                    if (
+                        self._position_ids.ndim == 3
+                        and self._position_ids.shape[1] == batch_size
+                        and self._position_ids.shape[-1] >= cache_offset + seq_length
+                    ):
+                        position_ids = self._position_ids[
+                            :, :, cache_offset : cache_offset + seq_length
+                        ]
+                    elif (
+                        self._position_ids.ndim == 2
+                        and self._position_ids.shape[0] == batch_size
+                        and self._position_ids.shape[-1] >= cache_offset + seq_length
+                    ):
+                        position_ids = self._position_ids[
+                            :, cache_offset : cache_offset + seq_length
+                        ]
+                    else:
+                        position_ids, rope_deltas = self.get_rope_index(
+                            inputs, image_grid_thw, video_grid_thw, rope_mask
+                        )
+                        self._rope_deltas = rope_deltas
+                        self._position_ids = position_ids
+                else:
+                    position_ids, rope_deltas = self.get_rope_index(
+                        inputs, image_grid_thw, video_grid_thw, rope_mask
+                    )
+                    self._rope_deltas = rope_deltas
+                    self._position_ids = position_ids
             else:
                 # Use the prev pre-calculated rope-deltas to get the correct position ids
                 batch_size, seq_length = inputs.shape
-                delta = mx.array(
-                    cache_offset + self._rope_deltas if cache is not None else 0
+
+                # Use per-sequence offsets if available (for batched generation)
+                if cache_offset_array is not None:
+                    # Per-sequence cache offsets for continuous batching
+                    base_offset = cache_offset_array[:batch_size].reshape(-1, 1)
+                else:
+                    base_offset = mx.array(cache_offset)
+
+                rope_delta_src = (
+                    rope_deltas_kw if rope_deltas_kw is not None else self._rope_deltas
                 )
+                if rope_delta_src is not None:
+                    rope_delta = rope_delta_src
+                    if rope_delta.ndim == 0:
+                        rope_delta = mx.expand_dims(rope_delta, axis=0)
+                    if rope_delta.shape[0] < batch_size:
+                        rope_delta = mx.tile(rope_delta, (batch_size, 1))
+                    else:
+                        rope_delta = rope_delta[:batch_size]
+                    delta = base_offset + rope_delta
+                else:
+                    delta = base_offset
+
                 position_ids = mx.arange(seq_length).reshape(1, -1)
                 position_ids = mx.broadcast_to(position_ids, (batch_size, seq_length))
 
-                if cache_offset is not None:
-                    if delta.ndim == 0:
-                        delta = mx.expand_dims(delta, axis=0)
+                if delta.ndim == 0:
+                    delta = mx.expand_dims(delta, axis=0)
+                if delta.ndim == 1:
+                    delta = delta.reshape(-1, 1)
 
-                    if delta.shape[0] < batch_size:
-                        delta = mx.tile(delta, (batch_size, 1))
-                    else:
-                        # Slice delta to match batch
-                        delta = delta[:batch_size]
-
-                position_ids = mx.add(position_ids, delta)[None, ...]
-                position_ids = mx.broadcast_to(
-                    position_ids, (3, batch_size, seq_length)
-                )
+                position_ids = mx.add(position_ids, delta)
+                if self._position_ids is not None and self._position_ids.ndim == 3:
+                    position_ids = position_ids[None, ...]
+                    position_ids = mx.broadcast_to(
+                        position_ids, (3, batch_size, seq_length)
+                    )
 
         out = self.model(
             inputs,
@@ -617,15 +649,7 @@ class LanguageModel(nn.Module):
             position_ids=position_ids,
             visual_pos_masks=visual_pos_masks,
             deepstack_visual_embeds=deepstack_visual_embeds,
-            layer_start=layer_start,
-            layer_end=layer_end,
-            skip_final_norm=skip_final_norm,
         )
-
-        # If skip_final_norm, return intermediate hidden states (for staged forward pass)
-        if skip_final_norm:
-            return out  # Return raw hidden states, not LanguageModelOutput
-
         if self.args.tie_word_embeddings:
             out = self.model.embed_tokens.as_linear(out)
         else:

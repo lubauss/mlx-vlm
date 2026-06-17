@@ -6,6 +6,7 @@ import mlx.nn as nn
 import numpy as np
 from transformers import AutoProcessor
 
+from ..base import InputEmbeddingsFeatures
 from .config import ModelConfig, ProjectorConfig
 from .language import LanguageModel
 from .processing_deepsek_vl_v2 import DeepseekVLV2Processor
@@ -316,10 +317,13 @@ class Model(nn.Module):
         input_ids: Optional[mx.array] = None,
         pixel_values: Optional[mx.array] = None,
         images_spatial_crop: Optional[mx.array] = None,
-        image_seq_mask: Optional[mx.array] = None,
+        images_seq_mask: Optional[mx.array] = None,
+        **kwargs,
     ):
         if pixel_values is None:
-            return self.language_model.model.embed_tokens(input_ids)
+            return InputEmbeddingsFeatures(
+                inputs_embeds=self.language_model.model.embed_tokens(input_ids)
+            )
 
         bs = pixel_values.shape[0]
         max_n_images = pixel_values.shape[1]
@@ -333,27 +337,33 @@ class Model(nn.Module):
                 num_width_tiles, num_height_tiles = images_spatial_crop[idx][jdx]
                 if num_width_tiles == 0 or num_height_tiles == 0:
                     break
-                batch_num_tiles[idx] += (
-                    1 + num_width_tiles * num_height_tiles
-                ).tolist()
+                batch_num_tiles[idx] += int(
+                    (1 + num_width_tiles * num_height_tiles).item()
+                )
 
-            total_tiles.append(pixel_values[idx, : batch_num_tiles[idx]])
+            total_tiles.append(pixel_values[idx, : int(batch_num_tiles[idx])])
 
         total_tiles = mx.concatenate(total_tiles, axis=0)
 
         if total_tiles.shape[0] == 0:
-            return self.language_model.model.embed_tokens(input_ids)
+            return InputEmbeddingsFeatures(
+                inputs_embeds=self.language_model.model.embed_tokens(input_ids)
+            )
 
         # Get the input embeddings from the language model
         input_embeds = self.language_model.model.embed_tokens(input_ids)
 
-        # Get the ouptut hidden states from the vision model
-        hidden_states, *_ = self.vision(
-            total_tiles.transpose(0, 2, 3, 1), output_hidden_states=True
-        )
+        cached = kwargs.get("cached_image_features", None)
+        if cached is not None:
+            image_features = cached
+        else:
+            # Get the ouptut hidden states from the vision model
+            hidden_states, *_ = self.vision(
+                total_tiles.transpose(0, 2, 3, 1), output_hidden_states=True
+            )
 
-        # Pass image features through the multi-modal projector
-        image_features = self.projector(hidden_states)
+            # Pass image features through the multi-modal projector
+            image_features = self.projector(hidden_states)
 
         _, hw, n_dim = image_features.shape
         h = w = int(hw**0.5)
@@ -362,13 +372,13 @@ class Model(nn.Module):
             input_embeds,
             image_features,
             images_spatial_crop,
-            image_seq_mask,
+            images_seq_mask,
             h,
             w,
             n_dim,
         )
 
-        return image_features
+        return InputEmbeddingsFeatures(inputs_embeds=image_features)
 
     @property
     def layers(self):
@@ -385,11 +395,13 @@ class Model(nn.Module):
 
         images_spatial_crop = kwargs.get("images_spatial_crop", None)
         images_seq_mask = kwargs.get("images_seq_mask", None)
-        input_embeddings = self.get_input_embeddings(
+        input_embeddings_features = self.get_input_embeddings(
             input_ids, pixel_values, images_spatial_crop, images_seq_mask
         )
         logits = self.language_model(
-            input_ids, cache=cache, inputs_embeds=input_embeddings
+            input_ids,
+            cache=cache,
+            inputs_embeds=input_embeddings_features.inputs_embeds,
         )
         return logits
 

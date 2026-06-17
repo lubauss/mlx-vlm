@@ -141,22 +141,23 @@ class Attention(nn.Module):
 
         q = apply_rotary_pos_emb_vision(mx.expand_dims(q, 0), rotary_pos_emb)[0]
         k = apply_rotary_pos_emb_vision(mx.expand_dims(k, 0), rotary_pos_emb)[0]
-        attention_mask = mx.full(
-            (1, seq_length, seq_length), mx.finfo(q.dtype).min, dtype=q.dtype
-        )
-
-        for i in range(1, len(cu_seqlens)):
-            start = int(cu_seqlens[i - 1])
-            end = int(cu_seqlens[i])
-            attention_mask[..., start:end, start:end] = 0
 
         q = q.transpose(0, 2, 1, 3)
         k = k.transpose(0, 2, 1, 3)
         v = v.transpose(0, 2, 1, 3)
 
-        output = mx.fast.scaled_dot_product_attention(
-            q, k, v, scale=self.scale, mask=attention_mask
-        )
+        splits = [
+            mx.split(tensor, cu_seqlens[1:-1].tolist(), axis=2) for tensor in (q, k, v)
+        ]
+
+        attn_outputs = []
+        for q, k, v in zip(*splits):
+            output = mx.fast.scaled_dot_product_attention(
+                q, k, v, scale=self.scale, mask=None
+            )
+            attn_outputs.append(output)
+
+        output = mx.concatenate(attn_outputs, axis=2)
         output = output.transpose(0, 2, 1, 3)
         output = output.reshape(seq_length, -1)
         return self.proj(output)
@@ -302,7 +303,6 @@ class VisionModel(nn.Module):
                 vit_merger_window_size,
             )
 
-            # Replace torch operations with numpy
             seqlens = mx.sum(index_padded != -100, axis=(2, 3)).reshape(-1)
             index_padded = index_padded.reshape(-1)
             index = np.where(index_padded != -100)[
@@ -318,7 +318,6 @@ class VisionModel(nn.Module):
             cu_window_seqlens.extend(cu_seqlens_tmp.tolist())
             window_index_id += int(grid_t * llm_grid_h * llm_grid_w)
 
-        # Replace torch.cat with np.concatenate
         window_index = mx.concatenate(window_index, axis=0)
         cu_window_seqlens = mx.array(cu_window_seqlens)
 

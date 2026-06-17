@@ -5,6 +5,8 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
+from ..base import InputEmbeddingsFeatures
+from . import processing_idefics3  # noqa: F401
 from .config import ModelConfig
 from .language import LanguageModel
 from .vision import VisionModel
@@ -89,7 +91,9 @@ class Model(nn.Module):
         pixel_attention_mask = kwargs.get("pixel_attention_mask", None)
 
         if pixel_values is None:
-            return self.language_model.embed_tokens(input_ids)
+            return InputEmbeddingsFeatures(
+                inputs_embeds=self.language_model.embed_tokens(input_ids)
+            )
 
         inputs_embeds = self.language_model.embed_tokens(input_ids)
 
@@ -108,8 +112,8 @@ class Model(nn.Module):
 
         if pixel_attention_mask is None:
             pixel_attention_mask = mx.ones(
-                (pixel_values.size(0), pixel_values.size(2), pixel_values.size(3)),
-                dtype=mx.bool,
+                (pixel_values.shape[0], pixel_values.shape[2], pixel_values.shape[3]),
+                dtype=mx.bool_,
             )
         else:
             # Remove padding images from the mask
@@ -139,19 +143,23 @@ class Model(nn.Module):
         # Sum over patch dimensions and check if any pixels are active
         patch_attention_mask = reshaped.sum(axis=(-1, -2)) > 0
 
-        pooler_output, *_ = self.vision_model(
-            pixel_values.transpose(0, 2, 3, 1),
-            patch_attention_mask=patch_attention_mask,
-            output_hidden_states=True,
-        )
+        cached = kwargs.get("cached_image_features", None)
+        if cached is not None:
+            image_features = cached
+        else:
+            pooler_output, *_ = self.vision_model(
+                pixel_values.transpose(0, 2, 3, 1),
+                patch_attention_mask=patch_attention_mask,
+                output_hidden_states=True,
+            )
 
-        image_features = pooler_output.astype(pixel_values.dtype)
-        image_features = self.connector(image_features)
+            image_features = pooler_output.astype(pixel_values.dtype)
+            image_features = self.connector(image_features)
 
         final_inputs_embeds = self._prepare_inputs_for_multimodal(
             image_features, inputs_embeds, input_ids
         )
-        return final_inputs_embeds
+        return InputEmbeddingsFeatures(inputs_embeds=final_inputs_embeds)
 
     def _prepare_inputs_for_multimodal(self, image_features, inputs_embeds, input_ids):
         special_image_mask = input_ids == self.config.image_token_index
@@ -183,9 +191,13 @@ class Model(nn.Module):
         cache=None,
         **kwargs,
     ):
-        input_embeddings = self.get_input_embeddings(input_ids, pixel_values, **kwargs)
+        input_embeddings_features = self.get_input_embeddings(
+            input_ids, pixel_values, **kwargs
+        )
         logits = self.language_model(
-            inputs=input_ids, cache=cache, inputs_embeds=input_embeddings
+            inputs=input_ids,
+            cache=cache,
+            inputs_embeds=input_embeddings_features.inputs_embeds,
         )
         return logits
 

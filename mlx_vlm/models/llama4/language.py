@@ -79,9 +79,16 @@ class Attention(nn.Module):
             keys = mx.fast.rms_norm(keys, weight=None, eps=1e-6)
 
         if self.attn_temperature_tuning and not self.use_rope:
+            # arange needs scalar offset
+            offset_scalar = offset
+            if isinstance(offset_scalar, mx.array):
+                offset_scalar = offset_scalar.max().item()
             attn_scales = (
                 mx.log(
-                    mx.floor(mx.arange(offset + 1, offset + L + 1) / self.floor_scale)
+                    mx.floor(
+                        mx.arange(offset_scalar + 1, offset_scalar + L + 1)
+                        / self.floor_scale
+                    )
                     + 1.0
                 )
                 * self.attn_scale
@@ -238,10 +245,13 @@ class LlamaModel(nn.Module):
 
         if cache is not None:
             for idx, c in enumerate(cache):
-                if (idx + 1) % 4 != 0:
+                if (idx + 1) % 4 != 0 and hasattr(c, "maybe_trim_front"):
                     c.maybe_trim_front()
-            start = cache[0].start_position
+            start = getattr(cache[0], "start_position", 0)
             offset = cache[0].offset
+            # Handle array-valued offset from BatchKVCache
+            if isinstance(offset, mx.array):
+                offset = offset.max().item()
         else:
             start = 0
             offset = 0
@@ -277,14 +287,15 @@ class LanguageModel(nn.Module):
 
     def __call__(
         self,
-        input_ids: mx.array = None,
-        input_embeds: mx.array = None,
+        inputs: mx.array = None,
+        inputs_embeds: mx.array = None,
         mask: mx.array = None,
         cache=None,
+        **kwargs,
     ):
         out = self.model(
-            input_ids=input_ids,
-            input_embeds=input_embeds,
+            input_ids=inputs,
+            input_embeds=inputs_embeds,
             mask=mask,
             cache=cache,
         )

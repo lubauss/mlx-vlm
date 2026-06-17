@@ -1,4 +1,5 @@
 import argparse
+import gc
 import importlib.util
 import json
 import platform
@@ -25,16 +26,15 @@ if missing_packages:
     print("Please install them using: pip install " + " ".join(missing_packages))
     sys.exit(1)
 
+from importlib.metadata import version
+
 import psutil
 from rich.console import Console
 from rich.panel import Panel
 from tqdm import tqdm
-from transformers import __version__ as transformers_version
 
 from mlx_vlm import generate, load
 from mlx_vlm.prompt_utils import apply_chat_template
-from mlx_vlm.utils import load_config
-from mlx_vlm.version import __version__
 
 # Initialize console
 console = Console()
@@ -69,6 +69,12 @@ def parse_args():
     parser.add_argument(
         "--max-tokens", type=int, default=100, help="Maximum tokens to generate"
     )
+    parser.add_argument(
+        "--trust-remote-code",
+        action="store_true",
+        default=False,
+        help="Trust remote code",
+    )
     parser.add_argument("--resize-shape", type=int, default=None, help="Resize shape")
     return parser.parse_args()
 
@@ -90,12 +96,12 @@ def get_device_info():
         return None
 
 
-def test_model_loading(model_path):
+def run_model_loading(model_path, trust_remote_code=False):
     try:
         console.print("[bold green]Loading model...")
         start_time = time.time()
-        model, processor = load(model_path, trust_remote_code=True)
-        config = load_config(model_path, trust_remote_code=True)
+        model, processor = load(model_path, trust_remote_code=trust_remote_code)
+        config = model.config.to_dict()
         end_time = time.time()
         console.print(
             f"[bold green]✓[/] Model loaded successfully in {end_time - start_time:.2f} seconds"
@@ -107,7 +113,7 @@ def test_model_loading(model_path):
         return None, None, None, True
 
 
-def test_generation(
+def run_generation(
     model, processor, config, model_path, test_inputs, vision_language=True
 ):
     try:
@@ -174,7 +180,7 @@ def main():
         "prompt": args.prompt,
         "language_only_prompt": args.language_only_prompt,
         "kwargs": {
-            "temp": args.temperature,
+            "temperature": args.temperature,
             "max_tokens": args.max_tokens,
             "resize_shape": (
                 (args.resize_shape, args.resize_shape) if args.resize_shape else None
@@ -188,12 +194,14 @@ def main():
         console.print(Panel(f"Testing {model_path}", style="bold blue"))
 
         # Run tests
-        model, processor, config, error = test_model_loading(model_path)
+        model, processor, config, error = run_model_loading(
+            model_path, args.trust_remote_code
+        )
 
         if not error and model:
             print("\n")
             # Test vision-language generation
-            error |= test_generation(
+            error |= run_generation(
                 model, processor, config, model_path, test_inputs, vision_language=True
             )
 
@@ -204,13 +212,15 @@ def main():
             mx.reset_peak_memory()
 
             # Test language-only generation
-            error |= test_generation(
+            error |= run_generation(
                 model, processor, config, model_path, test_inputs, vision_language=False
             )
             print("\n")
 
         console.print("[bold blue]Cleaning up...")
-        del model, processor
+        del model, processor, config
+        mx.synchronize()
+        gc.collect()
         mx.clear_cache()
         mx.reset_peak_memory()
         console.print("[bold green]✓[/] Cleanup complete\n")
@@ -235,9 +245,9 @@ def main():
                 f"""{platform.machine() == 'arm64' and f'''
             MAC OS:       v{platform.mac_ver()[0]}
             Python:       v{sys.version.split()[0]}
-            MLX:          v{mx.__version__}
-            MLX-VLM:      v{__version__}
-            Transformers: v{transformers_version}
+            MLX:          v{version('mlx')}
+            MLX-VLM:      v{version('mlx-vlm')}
+            Transformers: v{version('transformers')}
 
             Hardware:
             • Chip:       {device_info['SPDisplaysDataType'][0]['_name']}

@@ -59,18 +59,16 @@ class Florence2Attention(nn.Module):
             else hidden_states.shape[1]
         )
 
-        if (
-            is_cross_attention
-            and cache.cache_length > 0
-            and cache.keys.shape[2] == key_value_states.shape[1]
-        ):
-            # k = cache[0]
-            # v = cache[1]
-            k = cache.keys
-            v = cache.values
+        if is_cross_attention and cache is not None and cache.keys is not None:
+            # Cross-attention with cached keys/values - reuse them
+            if hasattr(cache, "state"):
+                state = cache.state
+                k, v = state[0], state[1]
+            else:
+                k, v = cache.keys, cache.values
 
         elif is_cross_attention:
-            # Cross attention
+            # Cross attention - compute and cache keys/values from encoder
             k = (
                 self.k_proj(key_value_states)
                 .reshape(batch_size, src_len, self.num_heads, self.head_dim)
@@ -81,8 +79,12 @@ class Florence2Attention(nn.Module):
                 .reshape(batch_size, src_len, self.num_heads, self.head_dim)
                 .transpose(0, 2, 1, 3)
             )
+            # Cache the cross-attention keys/values
+            if cache is not None:
+                cache.update_and_fetch(k, v)
+
         elif cache is not None:
-            # reuse k, v, self_attention
+            # Self-attention with cache - compute new k,v and concatenate with cache
             k = (
                 self.k_proj(hidden_states)
                 .reshape(batch_size, src_len, self.num_heads, -1)
@@ -93,10 +95,11 @@ class Florence2Attention(nn.Module):
                 .reshape(batch_size, src_len, self.num_heads, -1)
                 .transpose(0, 2, 1, 3)
             )
-
+            # update_and_fetch handles cache concatenation
             k, v = cache.update_and_fetch(k, v)
+
         else:
-            # Self attention
+            # Self attention without cache (encoder)
             k = (
                 self.k_proj(hidden_states)
                 .reshape(batch_size, src_len, self.num_heads, self.head_dim)
@@ -107,9 +110,6 @@ class Florence2Attention(nn.Module):
                 .reshape(batch_size, src_len, self.num_heads, self.head_dim)
                 .transpose(0, 2, 1, 3)
             )
-
-        if self.is_decoder:
-            cache.update(k, v)
 
         if self.is_causal and self.is_decoder:
             causal_mask = create_attention_mask(hidden_states)
@@ -193,15 +193,13 @@ class Florence2DecoderLayer(nn.Module):
         if encoder_hidden_states is not None:
             residual = hidden_states
 
-            mask = create_attention_mask(hidden_states)
-
             # cross_attn cached key/values tuple is at positions 3,4 of cache tuple
             cross_attn_cache = cache[-1] if cache[-1] is not None else None
 
             hidden_states = self.encoder_attn(
                 hidden_states,
                 key_value_states=encoder_hidden_states,
-                attention_mask=mask,
+                attention_mask=encoder_attention_mask,
                 cache=cross_attn_cache,
             )
             hidden_states = residual + hidden_states
@@ -311,7 +309,15 @@ class Florence2Decoder(nn.Module):
         if positions.ndim == 1:
             positions = mx.expand_dims(positions, axis=0)
 
-        cache_length = cache[0][0].keys.shape[2] if cache[0][0].cache_length > 0 else 0
+        first_cache = cache[0][0]
+        if first_cache.keys is not None:
+            cache_length = (
+                first_cache._idx
+                if hasattr(first_cache, "_idx")
+                else first_cache.cache_length
+            )
+        else:
+            cache_length = 0
 
         bsz, seq_len = inputs_embeds.shape[:2]
         positions = mx.arange(
@@ -411,9 +417,20 @@ class LanguageModel(nn.Module):
         self.model = Florence2LanguageModel(config)
         self.lm_head = nn.Linear(config.d_model, config.vocab_size, bias=False)
 
+    @staticmethod
+    def _to_decoder_step_ids(inputs: mx.array) -> mx.array:
+        """Normalize token tensors to one-step decoder ids with shape [batch, 1]."""
+        if inputs.ndim == 0:
+            return inputs[None, None]
+        if inputs.ndim == 1:
+            return inputs[:, None]
+        if inputs.ndim == 2:
+            return inputs[:, -1:] if inputs.shape[-1] != 1 else inputs
+        return mx.reshape(inputs, (inputs.shape[0], -1))[:, -1:]
+
     def __call__(
         self,
-        input_ids=None,
+        inputs=None,
         inputs_embeds=None,
         decoder_input_ids=None,
         decoder_inputs_embeds=None,
@@ -421,9 +438,26 @@ class LanguageModel(nn.Module):
         decoder_attention_mask=None,
         encoder_outputs=None,
         cache=None,
+        **kwargs,
     ):
+        cross_attention_states = kwargs.get("cross_attention_states", None)
+        if encoder_outputs is None and cross_attention_states is not None:
+            encoder_outputs = cross_attention_states
+
+        # In generation, callers may pass the next decode token as `inputs`.
+        # Normalize it to decoder_input_ids so encoder-decoder decoding stays robust
+        # across caller-specific tensor rank conventions.
+        if (
+            encoder_outputs is not None
+            and decoder_input_ids is None
+            and decoder_inputs_embeds is None
+            and inputs is not None
+        ):
+            decoder_input_ids = self._to_decoder_step_ids(inputs)
+            inputs = None
+
         decoder_outputs, encoder_outputs = self.model(
-            input_ids,
+            inputs,
             inputs_embeds,
             decoder_input_ids,
             decoder_inputs_embeds,
@@ -433,7 +467,11 @@ class LanguageModel(nn.Module):
             cache,
         )
         out = self.lm_head(decoder_outputs)
-        return LanguageModelOutput(logits=out, encoder_outputs=encoder_outputs)
+        return LanguageModelOutput(
+            logits=out,
+            encoder_outputs=encoder_outputs,
+            cross_attention_states=encoder_outputs,
+        )
 
     @property
     def layers(self):
